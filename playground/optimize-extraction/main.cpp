@@ -1,4 +1,5 @@
 #include "thermal.hpp"
+#include "extraction.hpp"
 #include <algorithm>
 #include <iomanip>
 #include <iostream>
@@ -26,7 +27,7 @@ namespace experiment {
                 const double k = 10. * dx;
                 Matrix A = Matrix::Zero(size, size);
                 A.diagonal().setConstant(2 * k);
-                A(0, 0) = A(size - 1, size - 1) = k + conductance(100.);
+                A(0, 0) = A(size - 1, size - 1) = k + conductance(htc_min);
                 A.diagonal(1).setConstant(-k); A.diagonal(-1).setConstant(-k);
                 Eigen::SelfAdjointEigenSolver<Matrix> es(A);
                 eigen[a] = es.eigenvalues(); Q[a] = es.eigenvectors().leftCols(spectral_order);
@@ -216,15 +217,15 @@ namespace experiment {
                 const Matrix rhs = basis.block_rhs(train_set[best], candidates[best].z).leftCols(target);
                 basis.append(solver.solve(train_set[best], rhs));
             } else {
-                const int a = bucket(train_set[best].shift);
+                const double shift = train_set[best].shift;
                 std::vector<int> ids {best};
                 if (method == Method::CrossPca) {
                     ids.clear();
                     for (int i = 0; i < static_cast<int>(train_set.size()); ++i)
-                        if (bucket(train_set[i].shift) == a) ids.push_back(i);
+                        if (train_set[i].shift == shift) ids.push_back(i);
                 }
                 const Matrix rhs = basis.pca_rhs(train_set, candidates, ids, std::min(4, target));
-                basis.append(solver.solve(anchor(a), rhs));
+                basis.append(solver.solve(anchor(shift), rhs));
             }
             if (basis.rank % 8 == 0 || basis.rank == max_rank) record();
         }
@@ -254,15 +255,31 @@ int main(int argc, char** argv)
 {
     using namespace experiment;
     try {
-        if (argc > 4) throw std::invalid_argument("Usage: optimize-extraction [seed [rank [die conductivity]]]");
+        if (argc > 5) throw std::invalid_argument("Usage: optimize-extraction [seed [rank [die conductivity [matching tolerance]]]]");
         const unsigned seed = argc > 1 ? static_cast<unsigned>(std::stoul(argv[1])) : 71;
         const int rank = argc > 2 ? std::stoi(argv[2]) : 64;
         const double die = argc > 3 ? std::stod(argv[3]) : 40.;
+        const double tolerance = argc > 4 ? std::stod(argv[4]) : 1e-3;
+        if (!(tolerance > 0. && tolerance < 1.))
+            throw std::invalid_argument("Matching tolerance must be in (0, 1)");
         if (rank < 8 || rank % 8 || rank >= n || !std::isfinite(die) || die < 10.)
             throw std::invalid_argument("Rank must be a positive multiple of 8 below 122400; die conductivity must be >= 10");
         check(mhs_log_set_level(MHS_LOG_LEVEL_WARN));
         const Thermal model(die);
-        const auto train_set = conditions(seed, false), test_set = conditions(seed + 2000, true);
+        const auto spectral_start = Clock::now();
+        mhs::app::erom::Statistics spectral_stats;
+        Condition low = anchor(0), high = anchor(0);
+        low.h.fill(htc_min); high.h.fill(htc_max);
+        const auto positive = mhs::app::erom::matching_shifts(
+            model.matrix(low), model.matrix(high), model.mass, tolerance, spectral_stats);
+        Spectrum spectrum {spectral_stats.lambda_min, spectral_stats.lambda_max, {0.}};
+        spectrum.shifts.insert(spectrum.shifts.end(), positive.begin(), positive.end());
+        const double spectral_seconds = elapsed(spectral_start);
+        std::cerr << "Global spectrum: [" << spectrum.lower << ", " << spectrum.upper
+                  << "], spectral setup " << spectral_seconds << " s; matching shifts:";
+        for (double shift : spectrum.shifts) std::cerr << ' ' << shift;
+        std::cerr << '\n';
+        const auto train_set = conditions(seed, false, spectrum), test_set = conditions(seed + 2000, true, spectrum);
         std::vector<Run> runs;
         for (const auto method : {Method::BlockGreedy, Method::SinglePca, Method::CrossPca}) {
             std::cerr << "Training " << name(method) << '\n';
@@ -271,11 +288,13 @@ int main(int argc, char** argv)
         std::cerr << "Evaluating shared held-out FOM responses\n";
         evaluate(model, runs, test_set);
         std::cout << std::setprecision(10)
-                  << "seed,die,method,rank,seconds,setups,solves,iterations,setup_seconds,solve_seconds,point_K,source_K,face_K,steady_point_K\n";
+                  << "seed,die,method,rank,seconds,setups,solves,iterations,setup_seconds,solve_seconds,point_K,source_K,face_K,steady_point_K,spectral_seconds,lambda_min,lambda_max,positive_shifts,matching_tolerance\n";
         for (const auto& run : runs) for (const auto& r : run.records)
             std::cout << seed << ',' << die << ',' << name(run.method) << ',' << r.rank << ',' << r.time << ','
                       << r.stats.setups << ',' << r.stats.solves << ',' << r.stats.iterations << ',' << r.stats.setup_s << ','
-                      << r.stats.solve_s << ',' << r.point << ',' << r.source << ',' << r.face << ',' << r.steady_point << '\n';
+                      << r.stats.solve_s << ',' << r.point << ',' << r.source << ',' << r.face << ',' << r.steady_point << ','
+                      << spectral_seconds << ',' << spectrum.lower << ',' << spectrum.upper << ','
+                      << positive.size() << ',' << tolerance << '\n';
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n'; return 1;

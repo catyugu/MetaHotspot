@@ -28,7 +28,12 @@ namespace experiment {
     constexpr double dx = 0.0002;
     constexpr std::array<std::array<int, 3>, 2> lo {{{6, 8, 24}, {39, 37, 24}}};
     constexpr std::array<std::array<int, 3>, 2> hi {{{21, 23, 30}, {54, 52, 30}}};
-    constexpr std::array<double, 3> shifts {0., 5., 100.};
+    constexpr double htc_min = 100., htc_max = 10000.;
+
+    struct Spectrum {
+        double lower, upper;
+        std::vector<double> shifts;
+    };
 
     inline double elapsed(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
     inline int cell(int i, int j, int k) { return (i * dims[1] + j) * dims[2] + k; }
@@ -44,17 +49,15 @@ namespace experiment {
             return a;
         }
     };
-    inline Condition anchor(int i) { return {{1000, 1000, 1000, 1000, 1000, 1000}, shifts[i]}; }
-    inline int bucket(double s)
+    inline Condition anchor(double shift)
     {
-        int i = 0;
-        for (int j = 1; j < 3; ++j)
-            if (std::abs(std::log1p(s) - std::log1p(shifts[j])) < std::abs(std::log1p(s) - std::log1p(shifts[i]))) i = j;
-        return i;
+        const double h = std::sqrt(htc_min * htc_max);
+        return {{h, h, h, h, h, h}, shift};
     }
 
     // Seven-dimensional digitally shifted Sobol sequence (Joe-Kuo direction numbers).
-    inline std::vector<Condition> conditions(unsigned seed, bool test)
+    // The seventh dimension is used only by the independent holdout set.
+    inline std::vector<Condition> conditions(unsigned seed, bool test, const Spectrum& spectrum)
     {
         constexpr std::array<unsigned, 7> poly {1, 3, 7, 11, 13, 19, 25};
         constexpr unsigned initial[7][4] {{1}, {1}, {1, 3}, {1, 3, 1}, {1, 1, 1}, {1, 1, 3, 3}, {1, 3, 5, 13}};
@@ -81,23 +84,32 @@ namespace experiment {
                 auto bits = scramble[d];
                 for (unsigned j = 0; j < 32; ++j) if ((gray >> j) & 1u) bits ^= v[d][j];
                 const double q = std::ldexp(static_cast<double>(bits), -32);
-                if (d < 6) p.h[d] = 100 * std::pow(100., q);
-                else p.shift = q < .2 ? 0. : std::pow(10., -1 + 3.5 * q);
+                if (d < 6) p.h[d] = std::exp(std::lerp(std::log(htc_min), std::log(htc_max), q));
+                else if (test) p.shift = q < .2 ? 0. : std::exp(std::lerp(
+                    std::log(spectrum.lower), std::log(spectrum.upper), (q - .2) / .8));
             }
             out.push_back(p);
         }
         if (test) {
-            out.push_back({{100, 10000, 10000, 100, 100, 10000}, 0});
-            out.push_back({{10000, 100, 100, 10000, 10000, 100}, 1});
-            out.push_back({{100, 100, 10000, 10000, 100, 10000}, 20});
-            out.push_back({{10000, 10000, 10000, 10000, 10000, 10000}, 200});
-        } else {
-            out.push_back({{100, 100, 100, 100, 100, 100}, 0});
-            out.push_back({{10000, 10000, 10000, 10000, 10000, 10000}, 0});
-            out.push_back({{100, 10000, 100, 10000, 100, 10000}, 30});
-            out.push_back({{10000, 100, 10000, 100, 10000, 100}, 100});
+            out.push_back({{htc_min, htc_max, htc_max, htc_min, htc_min, htc_max}, 0});
+            out.push_back({{htc_max, htc_min, htc_min, htc_max, htc_max, htc_min}, spectrum.lower});
+            out.push_back({{htc_min, htc_min, htc_max, htc_max, htc_min, htc_max},
+                std::exp((std::log(spectrum.lower) + std::log(spectrum.upper)) / 2)});
+            out.push_back({{htc_max, htc_max, htc_max, htc_max, htc_max, htc_max}, spectrum.upper});
+            return out;
         }
-        return out;
+        out.push_back({{htc_min, htc_min, htc_min, htc_min, htc_min, htc_min}, 0});
+        out.push_back({{htc_max, htc_max, htc_max, htc_max, htc_max, htc_max}, 0});
+        out.push_back({{htc_min, htc_max, htc_min, htc_max, htc_min, htc_max}, 0});
+        out.push_back({{htc_max, htc_min, htc_max, htc_min, htc_max, htc_min}, 0});
+        std::vector<Condition> candidates;
+        candidates.reserve(out.size() * spectrum.shifts.size());
+        for (const double shift : spectrum.shifts)
+            for (auto p : out) {
+                p.shift = shift;
+                candidates.push_back(p);
+            }
+        return candidates;
     }
 
     inline void check(mhs_status_t status)

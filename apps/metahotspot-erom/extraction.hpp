@@ -38,6 +38,8 @@ namespace mhs::app::erom {
     // Application-local numerical kernels; no extraction implementation enters the SDK.
     Sparse add_diagonal(const Sparse& matrix, const Vector& diagonal);
     Vector solve_positive(const Matrix& matrix, const Vector& rhs);
+    core::Vector<double> matching_shifts(
+        const Sparse& low, const Sparse& high, const Vector& capacity, double tolerance, Statistics& statistics);
     Matrix build_basis(const Prepared& project, const Vector& lower, const Vector& upper,
         const core::Vector<int>& regions, double tolerance, Statistics& statistics);
 } // namespace mhs::app::erom

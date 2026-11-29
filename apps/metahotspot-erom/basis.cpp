@@ -9,8 +9,6 @@
 #include <stdexcept>
 
 namespace mhs::app::erom {
-    core::Vector<double> matching_shifts(
-        const Sparse& low, const Sparse& high, const Vector& capacity, double tolerance, Statistics& statistics);
     Matrix compress_snapshots(const core::Vector<Vector>& snapshots, double tolerance);
 
     Sparse add_diagonal(const Sparse& matrix, const Vector& diagonal)
