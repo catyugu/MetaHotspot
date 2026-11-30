@@ -1,5 +1,5 @@
 add_executable(optimize-extraction main.cpp)
-target_link_libraries(optimize-extraction PRIVATE mhs::linear mhs::c_api mhs::erom_extraction Eigen3::Eigen)
+target_link_libraries(optimize-extraction PRIVATE mhs::c_api mhs::erom_extraction Eigen3::Eigen)
 target_include_directories(optimize-extraction PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../apps/metahotspot-erom)
 target_compile_features(optimize-extraction PRIVATE cxx_std_20)
 if(WIN32)

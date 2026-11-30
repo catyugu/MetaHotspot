@@ -1,8 +1,8 @@
 #include "thermal.hpp"
-#include "extraction.hpp"
 #include <algorithm>
 #include <iomanip>
 #include <iostream>
+#include <numeric>
 #include <utility>
 
 namespace experiment {
@@ -16,11 +16,10 @@ namespace experiment {
         std::vector<int> modes;
         Vector lambda;
         double tail = 0., mass = 0.;
-        Sketch(const Thermal& m, unsigned seed, bool energy) : row(n), sign(n), mass(m.mass.minCoeff())
+        Sketch(const Thermal& m, unsigned seed) : row(n), sign(n), mass(m.mass.minCoeff())
         {
             std::mt19937 rng(seed);
             for (int i = 0; i < n; ++i) { row[i] = rng() % sketch_rows; sign[i] = rng() % 2 ? 1 : -1; }
-            if (!energy) return;
             std::array<Vector, 3> eigen;
             for (int a = 0; a < 3; ++a) {
                 const int size = dims[a];
@@ -83,13 +82,12 @@ namespace experiment {
     struct Candidate { Matrix z, residual, normalize; double score; };
     struct Basis {
         const Thermal& m;
-        bool energy;
         Sketch sketch;
         Matrix V, B, SB;
         std::array<Matrix, terms> A, SA;
         int rank = 0;
-        Basis(const Thermal& model, int capacity, unsigned seed, bool weighted)
-            : m(model), energy(weighted), sketch(m, seed, energy), V(n, capacity), B(capacity, ports), SB(sketch.project(m.B))
+        Basis(const Thermal& model, int capacity, unsigned seed)
+            : m(model), sketch(m, seed), V(n, capacity), B(capacity, ports), SB(sketch.project(m.B))
         {
             for (int t = 0; t < terms; ++t) {
                 A[t].resize(capacity, capacity); SA[t].resize(sketch.size(), capacity);
@@ -139,21 +137,15 @@ namespace experiment {
             Matrix sa = SA[0].leftCols(rank);
             const auto coeff = p.coefficients();
             for (int t = 1; t < terms; ++t) sa += coeff[t] * SA[t].leftCols(rank);
-            Matrix residual = SB - sa * z, normalize;
-            double score;
-            if (energy) {
-                sketch.weight(residual, p.shift);
-                const Matrix H = B.topRows(rank).transpose() * z;
-                Eigen::LLT<Matrix> llt((H + H.transpose()) * .5);
-                if (llt.info() != Eigen::Success) throw std::runtime_error("Port transfer matrix is not SPD");
-                normalize = llt.matrixU().solve(Matrix::Identity(ports, ports));
-                residual = (residual * normalize).eval();
-                Eigen::SelfAdjointEigenSolver<Matrix> es(residual.transpose() * residual, Eigen::EigenvaluesOnly);
-                score = es.eigenvalues().maxCoeff();
-            } else {
-                for (int j = 0; j < ports; ++j) residual.col(j) /= m.B.col(j).norm();
-                score = residual.colwise().squaredNorm().maxCoeff();
-            }
+            Matrix residual = SB - sa * z;
+            sketch.weight(residual, p.shift);
+            const Matrix H = B.topRows(rank).transpose() * z;
+            Eigen::LLT<Matrix> llt((H + H.transpose()) * .5);
+            if (llt.info() != Eigen::Success) throw std::runtime_error("Port transfer matrix is not SPD");
+            Matrix normalize = llt.matrixU().solve(Matrix::Identity(ports, ports));
+            residual = (residual * normalize).eval();
+            Eigen::SelfAdjointEigenSolver<Matrix> es(residual.transpose() * residual, Eigen::EigenvaluesOnly);
+            const double score = std::sqrt(std::max(0., es.eigenvalues().maxCoeff()));
             return {std::move(z), std::move(residual), std::move(normalize), score};
         }
         Matrix block_rhs(const Condition& p, const Matrix& z) const
@@ -186,67 +178,91 @@ namespace experiment {
         }
     };
 
-    struct Record {
-        int rank;
-        double time;
-        Stats stats;
-        double point = 0., source = 0., face = 0., steady_point = 0.;
-    };
     struct Run {
         Method method;
+        double residual_tolerance, seconds, training_score;
+        int limited_shifts;
+        Stats stats;
         Basis basis;
-        std::vector<Record> records;
+        Matrix observations;
+        double point = 0., source = 0., face = 0., steady_point = 0.;
     };
-    Run train(const Thermal& m, unsigned seed, Method method, int max_rank, const std::vector<Condition>& train_set)
+    Run train(const Thermal& m, unsigned seed, Method method, int max_corrections,
+        double tolerance, const Spectrum& spectrum, const std::vector<Condition>& train_set)
     {
         const auto start = Clock::now();
-        const bool energy = method != Method::BlockGreedy;
-        Basis basis(m, max_rank, seed + 123, energy);
-        Solvers solver {m};
-        std::vector<Record> records;
-        basis.append(solver.solve(anchor(0), m.B));
-        auto record = [&] { records.push_back({basis.rank, elapsed(start), solver.stats}); };
-        record();
-        while (basis.rank < max_rank) {
-            std::vector<Candidate> candidates;
-            for (const auto& p : train_set) candidates.push_back(basis.candidate(p));
-            const int best = static_cast<int>(std::max_element(candidates.begin(), candidates.end(),
-                [](const auto& a, const auto& b) { return a.score < b.score; }) - candidates.begin());
-            const int target = std::min(max_rank - basis.rank, 8 - basis.rank % 8);
-            if (method == Method::BlockGreedy) {
-                const Matrix rhs = basis.block_rhs(train_set[best], candidates[best].z).leftCols(target);
-                basis.append(solver.solve(train_set[best], rhs));
-            } else {
-                const double shift = train_set[best].shift;
-                std::vector<int> ids {best};
-                if (method == Method::CrossPca) {
-                    ids.clear();
-                    for (int i = 0; i < static_cast<int>(train_set.size()); ++i)
-                        if (train_set[i].shift == shift) ids.push_back(i);
+        Basis basis(m, ports + static_cast<int>(spectrum.shifts.size()) * max_corrections, seed + 123);
+        Stats stats;
+        int limited_shifts = 0;
+        const auto group_size = train_set.size() / spectrum.shifts.size();
+        for (std::size_t a = 0; a < spectrum.shifts.size(); ++a) {
+            const double shift = spectrum.shifts[a];
+            const auto first = train_set.begin() + a * group_size;
+            const std::vector<Condition> group(first, first + group_size);
+            ShiftSolver solver(m, shift, stats);
+            if (a == 0) basis.append(solver.solve(anchor(shift), m.B));
+            const int initial_solves = stats.solves;
+            double score;
+            while (true) {
+                std::vector<Candidate> candidates;
+                for (const auto& p : group) candidates.push_back(basis.candidate(p));
+                const int best = static_cast<int>(std::max_element(candidates.begin(), candidates.end(),
+                    [](const auto& x, const auto& y) { return x.score < y.score; }) - candidates.begin());
+                score = candidates[best].score;
+                if (score <= tolerance) break;
+                const int remaining = max_corrections - (stats.solves - initial_solves);
+                // Keep the entire block for the baseline; the PCA methods take four directions.
+                const int count = method == Method::BlockGreedy ? ports : 4;
+                if (remaining < count) { ++limited_shifts; break; }
+                Matrix rhs;
+                if (method == Method::BlockGreedy) {
+                    rhs = basis.block_rhs(group[best], candidates[best].z) * candidates[best].normalize;
+                } else {
+                    std::vector<int> ids {best};
+                    if (method == Method::CrossPca) {
+                        ids.resize(group.size());
+                        std::iota(ids.begin(), ids.end(), 0);
+                    }
+                    rhs = basis.pca_rhs(group, candidates, ids, count);
                 }
-                const Matrix rhs = basis.pca_rhs(train_set, candidates, ids, std::min(4, target));
-                basis.append(solver.solve(anchor(shift), rhs));
+                // The worst condition supplies the correction operator in ALL methods.
+                // The same lower-HTC hierarchy preconditions every solve at this shift.
+                basis.append(solver.solve(group[best], rhs));
             }
-            if (basis.rank % 8 == 0 || basis.rank == max_rank) record();
+            std::cerr << name(method) << " shift=" << shift << " rank=" << basis.rank
+                      << " corrections=" << stats.solves - initial_solves << " score=" << score << '\n';
         }
-        return {method, std::move(basis), std::move(records)};
+        double training_score = 0.;
+        for (const auto& p : train_set) training_score = std::max(training_score, basis.candidate(p).score);
+        Matrix observations = m.observe(basis.V.leftCols(basis.rank));
+        // Held-out output evaluation needs only the projected matrices and observations.
+        basis.V.resize(0, 0);
+        return {method, tolerance, elapsed(start), training_score, limited_shifts, stats,
+            std::move(basis), std::move(observations)};
     }
-    void evaluate(const Thermal& m, std::vector<Run>& runs, const std::vector<Condition>& test_set)
+    void evaluate(const Thermal& m, std::vector<Run>& runs, std::vector<Condition> test_set)
     {
-        Solvers solver {m};
-        std::vector<Matrix> observations;
-        for (const auto& run : runs) observations.push_back(m.observe(run.basis.V.leftCols(run.basis.rank)));
-        for (const auto& p : test_set) {
-            const Matrix ref = m.observe(solver.solve(p, m.B));
-            const Vector scale = m.load_scale(p);
-            for (std::size_t i = 0; i < runs.size(); ++i) for (auto& record : runs[i].records) {
-                const Matrix error = observations[i].leftCols(record.rank) * runs[i].basis.solve(p, record.rank) - ref;
-                const Vector bound = error.cwiseAbs() * scale;
-                record.point = std::max(record.point, bound.head(6).maxCoeff());
-                record.source = std::max(record.source, bound.segment(6, 2).maxCoeff());
-                record.face = std::max(record.face, bound.tail(6).maxCoeff());
-                if (p.shift == 0.) record.steady_point = std::max(record.steady_point, bound.head(6).maxCoeff());
+        std::stable_sort(test_set.begin(), test_set.end(),
+            [](const auto& a, const auto& b) { return a.shift < b.shift; });
+        Stats stats;
+        for (auto first = test_set.begin(); first != test_set.end();) {
+            const auto end = std::find_if(first, test_set.end(),
+                [&](const auto& p) { return p.shift != first->shift; });
+            ShiftSolver solver(m, first->shift, stats);
+            for (auto it = first; it != end; ++it) {
+                const auto& p = *it;
+                const Matrix ref = m.observe(solver.solve(p, m.B));
+                const Vector scale = m.load_scale(p);
+                for (auto& run : runs) {
+                    const Matrix error = run.observations * run.basis.solve(p, run.basis.rank) - ref;
+                    const Vector bound = error.cwiseAbs() * scale;
+                    run.point = std::max(run.point, bound.head(6).maxCoeff());
+                    run.source = std::max(run.source, bound.segment(6, 2).maxCoeff());
+                    run.face = std::max(run.face, bound.tail(6).maxCoeff());
+                    if (p.shift == 0.) run.steady_point = std::max(run.steady_point, bound.head(6).maxCoeff());
+                }
             }
+            first = end;
         }
     }
 } // namespace experiment
@@ -255,15 +271,19 @@ int main(int argc, char** argv)
 {
     using namespace experiment;
     try {
-        if (argc > 5) throw std::invalid_argument("Usage: optimize-extraction [seed [rank [die conductivity [matching tolerance]]]]");
         const unsigned seed = argc > 1 ? static_cast<unsigned>(std::stoul(argv[1])) : 71;
-        const int rank = argc > 2 ? std::stoi(argv[2]) : 64;
-        const double die = argc > 3 ? std::stod(argv[3]) : 40.;
-        const double tolerance = argc > 4 ? std::stod(argv[4]) : 1e-3;
-        if (!(tolerance > 0. && tolerance < 1.))
-            throw std::invalid_argument("Matching tolerance must be in (0, 1)");
-        if (rank < 8 || rank % 8 || rank >= n || !std::isfinite(die) || die < 10.)
-            throw std::invalid_argument("Rank must be a positive multiple of 8 below 122400; die conductivity must be >= 10");
+        const double die = argc > 2 ? std::stod(argv[2]) : 40.;
+        const double tolerance = argc > 3 ? std::stod(argv[3]) : 1e-3;
+        const int max_corrections = argc > 4 ? std::stoi(argv[4]) : 32;
+        const double output_tolerance = argc > 5 ? std::stod(argv[5]) : 0.1;
+        std::vector<double> residual_tolerances;
+        for (int i = 6; i < argc; ++i) residual_tolerances.push_back(std::stod(argv[i]));
+        if (residual_tolerances.empty()) residual_tolerances = {0.05, 0.025, 0.01};
+        if (!(tolerance > 0. && tolerance < 1.) || !std::isfinite(die) || die < 10.
+            || max_corrections < ports || max_corrections % ports || !std::isfinite(output_tolerance) || output_tolerance <= 0.)
+            throw std::invalid_argument("Usage: optimize-extraction [seed [die [matching tolerance [max corrections per shift [output tolerance K [residual tolerances...]]]]]]");
+        for (double value : residual_tolerances)
+            if (!(value > 0. && value < 1.)) throw std::invalid_argument("Residual tolerance must be in (0, 1)");
         check(mhs_log_set_level(MHS_LOG_LEVEL_WARN));
         const Thermal model(die);
         const auto spectral_start = Clock::now();
@@ -280,21 +300,29 @@ int main(int argc, char** argv)
         for (double shift : spectrum.shifts) std::cerr << ' ' << shift;
         std::cerr << '\n';
         const auto train_set = conditions(seed, false, spectrum), test_set = conditions(seed + 2000, true, spectrum);
+        if (spectrum.shifts.size() > static_cast<std::size_t>((n - ports) / max_corrections))
+            throw std::invalid_argument("Maximum possible basis dimension exceeds the full-order model");
         std::vector<Run> runs;
-        for (const auto method : {Method::BlockGreedy, Method::SinglePca, Method::CrossPca}) {
-            std::cerr << "Training " << name(method) << '\n';
-            runs.push_back(train(model, seed, method, rank, train_set));
-        }
+        for (double residual_tolerance : residual_tolerances)
+            for (const auto method : {Method::BlockGreedy, Method::SinglePca, Method::CrossPca}) {
+                std::cerr << "Training " << name(method) << " tolerance=" << residual_tolerance << '\n';
+                runs.push_back(train(model, seed, method, max_corrections, residual_tolerance, spectrum, train_set));
+            }
         std::cerr << "Evaluating shared held-out FOM responses\n";
         evaluate(model, runs, test_set);
         std::cout << std::setprecision(10)
-                  << "seed,die,method,rank,seconds,setups,solves,iterations,setup_seconds,solve_seconds,point_K,source_K,face_K,steady_point_K,spectral_seconds,lambda_min,lambda_max,positive_shifts,matching_tolerance\n";
-        for (const auto& run : runs) for (const auto& r : run.records)
-            std::cout << seed << ',' << die << ',' << name(run.method) << ',' << r.rank << ',' << r.time << ','
-                      << r.stats.setups << ',' << r.stats.solves << ',' << r.stats.iterations << ',' << r.stats.setup_s << ','
-                      << r.stats.solve_s << ',' << r.point << ',' << r.source << ',' << r.face << ',' << r.steady_point << ','
+                  << "seed,die,method,residual_tolerance,rank,seconds,setups,solves,iterations,setup_seconds,solve_seconds,limited_shifts,final_training_score,point_K,source_K,face_K,steady_point_K,output_tolerance_K,output_pass,spectral_seconds,lambda_min,lambda_max,positive_shifts,matching_tolerance,max_corrections_per_shift\n";
+        for (const auto& run : runs) {
+            const auto& stats = run.stats;
+            std::cout << seed << ',' << die << ',' << name(run.method) << ',' << run.residual_tolerance << ','
+                      << run.basis.rank << ',' << run.seconds << ',' << stats.setups << ',' << stats.solves << ','
+                      << stats.iterations << ',' << stats.setup_s << ',' << stats.solve_s << ',' << run.limited_shifts << ','
+                      << run.training_score << ',' << run.point << ',' << run.source << ',' << run.face << ','
+                      << run.steady_point << ',' << output_tolerance << ','
+                      << (std::max({run.point, run.source, run.face}) <= output_tolerance) << ','
                       << spectral_seconds << ',' << spectrum.lower << ',' << spectrum.upper << ','
-                      << positive.size() << ',' << tolerance << '\n';
+                      << positive.size() << ',' << tolerance << ',' << max_corrections << '\n';
+        }
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n'; return 1;

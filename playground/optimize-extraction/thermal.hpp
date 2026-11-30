@@ -1,6 +1,6 @@
 #pragma once
 
-#include "linear/solver.hpp"
+#include "amg_solver.hpp"
 #include "metahotspot_c_api.h"
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
@@ -21,7 +21,7 @@
 namespace experiment {
     using Matrix = Eigen::MatrixXd;
     using Vector = Eigen::VectorXd;
-    using Sparse = Eigen::SparseMatrix<double, Eigen::RowMajor, mhs_sparse_index_t>;
+    using Sparse = mhs::app::erom::Sparse;
     using Clock = std::chrono::steady_clock;
     constexpr std::array dims {60, 60, 34};
     constexpr int n = dims[0] * dims[1] * dims[2], ports = 8, terms = 8;
@@ -41,7 +41,6 @@ namespace experiment {
     struct Condition {
         std::array<double, 6> h;
         double shift;
-        bool operator==(const Condition&) const = default;
         std::array<double, terms> coefficients() const
         {
             std::array<double, terms> a {1., shift};
@@ -220,7 +219,7 @@ namespace experiment {
         }
         Sparse matrix(const Condition& p) const
         {
-            Sparse A = K0; A.diagonal() += diagonal(p); return A;
+            Sparse A = K0; A.diagonal() += diagonal(p); A.makeCompressed(); return A;
         }
         Matrix apply(int t, const Matrix& x) const
         {
@@ -244,31 +243,35 @@ namespace experiment {
     };
 
     struct Stats { int setups = 0, solves = 0, iterations = 0; double setup_s = 0., solve_s = 0.; };
-    struct Solvers {
-        const Thermal& m;
-        Stats stats;
-        std::vector<std::pair<Condition, mhs::linear::SolverPtr>> cache;
+    // One hierarchy per visited shift. The actual HTC operator is supplied to CG.
+    class ShiftSolver {
+    public:
+        ShiftSolver(const Thermal& model, double shift, Stats& stats)
+            : m(model), stats(stats)
+        {
+            const auto start = Clock::now();
+            Condition reference = anchor(shift);
+            reference.h.fill(htc_min);
+            solver = std::make_unique<mhs::app::erom::ReusableAmg>(m.matrix(reference), 1e-9);
+            ++stats.setups;
+            stats.setup_s += elapsed(start);
+        }
         Matrix solve(const Condition& p, const Matrix& rhs)
         {
-            auto it = std::find_if(cache.begin(), cache.end(), [&](const auto& entry) { return entry.first == p; });
-            if (it == cache.end()) {
-                auto start = Clock::now();
-                auto solver = mhs::linear::create_solver({mhs::linear::SolverType::Amg, {1e-9, 1000}});
-                const Sparse A = m.matrix(p);
-                const auto nnz = static_cast<std::size_t>(A.nonZeros());
-                solver->compute({n, n, {A.outerIndexPtr(), n + 1}, {A.innerIndexPtr(), nnz}, {A.valuePtr(), nnz}});
-                if (cache.size() == 4) cache.erase(cache.begin());
-                cache.emplace_back(p, std::move(solver)); it = std::prev(cache.end());
-                ++stats.setups; stats.setup_s += elapsed(start);
-            }
-            Matrix x = Matrix::Zero(n, rhs.cols());
-            for (Eigen::Index j = 0; j < rhs.cols(); ++j) {
-                auto start = Clock::now();
-                const auto r = it->second->solve({rhs.col(j).data(), n}, {x.col(j).data(), n});
-                if (!r.success || !x.col(j).allFinite()) throw std::runtime_error("AMG response solve failed");
-                ++stats.solves; stats.iterations += r.iterations; stats.solve_s += elapsed(start);
-            }
+            const auto start = Clock::now();
+            const Sparse A = m.matrix(p);
+            Matrix x(n, rhs.cols());
+            const auto before = solver->iterations();
+            for (Eigen::Index j = 0; j < rhs.cols(); ++j)
+                x.col(j) = solver->solve(A, rhs.col(j), Vector::Zero(n));
+            stats.solves += static_cast<int>(rhs.cols());
+            stats.iterations += static_cast<int>(solver->iterations() - before);
+            stats.solve_s += elapsed(start);
             return x;
         }
+    private:
+        const Thermal& m;
+        Stats& stats;
+        std::unique_ptr<mhs::app::erom::ReusableAmg> solver;
     };
 } // namespace experiment
