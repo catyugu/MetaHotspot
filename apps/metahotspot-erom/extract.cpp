@@ -21,10 +21,10 @@ namespace mhs::app::erom {
             values[id] = solver::convection_conductance(facets[id].area(), default_htc[id], R[id]);
     }
 
-    void Prepared::add_boundary(Eigen::Ref<Vector> cells, Eigen::Ref<const Vector> facets) const
+    void Prepared::add_boundary(Eigen::Ref<Vector> cells, Eigen::Ref<const Vector> values) const
     {
         for (std::size_t i = 0; i < boundary_cells.size(); ++i)
-            cells[boundary_cells[i]] += facets[static_cast<Eigen::Index>(i)];
+            cells[boundary_cells[i]] += values[static_cast<Eigen::Index>(i)];
     }
 
     namespace {
