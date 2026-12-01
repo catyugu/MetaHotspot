@@ -1,13 +1,10 @@
 #include "compiler/project_compiler.hpp"
 
 #include "core/csr_matrix.hpp"
-#include "logging/logger.hpp"
 #include <algorithm>
 #include <numeric>
 #include <set>
 #include <stdexcept>
-#include <string_view>
-#include <tuple>
 
 namespace mhs::compiler {
     using namespace model;
@@ -28,9 +25,6 @@ namespace mhs::compiler {
             std::size_t component_index;
             core::EntityIndex face_index;
             const Facet* facet;
-            core::EntityIndex group_index; // boundary group, or diagnostic outline group
-            std::string_view name;
-            bool outline;
             Rect rect;
         };
 
@@ -161,12 +155,17 @@ namespace mhs::compiler {
                             throw std::invalid_argument("FOM source laws belong to the model");
                     }
                     project.dof_offsets_.push_back(core::detail::checked_sparse_size(project.dof_count() + size));
-                    if (component.boundaries.size() > asset->boundary_groups.size())
+                    const auto surface_count = [&] {
+                        if constexpr (reduced)
+                            return asset->surfaces.size();
+                        else
+                            return asset->boundary_groups.size();
+                    }();
+                    if (component.boundaries.size() > surface_count)
                         throw std::invalid_argument("unknown or non-connectable component boundary group index");
                     if (components.size() <= 1)
                         return;
-                    auto append = [&](core::EntityIndex face_index, const Facet& f, core::EntityIndex group_index,
-                                      std::string_view name, bool outline = false) {
+                    auto append = [&](FacetId face_index, const Facet& f) {
                         const auto axis = static_cast<std::size_t>(f.axis);
                         const auto plane = f.coordinate + component.offset[axis];
                         const auto rect = translate(f.bounds, f.axis, component.offset);
@@ -175,23 +174,15 @@ namespace mhs::compiler {
                             || !positive_rect(rect))
                             throw std::invalid_argument("component translation exceeds facet precision");
                         auto& faces = f.normal > 0 ? positive[axis][plane].faces : negative[axis];
-                        faces.push_back({i, face_index, &f, group_index, name, outline, rect});
+                        faces.push_back({i, face_index, &f, rect});
                     };
                     if constexpr (reduced) {
-                        for (core::EntityIndex id = 0; id < asset->interfaces.size(); ++id) {
-                            const auto& f = asset->interfaces[id];
-                            append(id, f.facet, f.boundary_group, asset->boundary_groups[f.boundary_group].name);
-                        }
-                        for (std::size_t group = 0; group < asset->outline.size(); ++group)
-                            for (const auto& f : asset->outline[group].facets)
-                                append(core::invalid_id, f, group, asset->outline[group].name, true);
+                        for (FacetId id = 0; id < asset->facets.size(); ++id)
+                            append(id, asset->facets[id]);
                     }
                     else {
-                        for (FacetId id = 0; id < asset->mesh.exterior_facets.size(); ++id) {
-                            const auto& face = asset->mesh.exterior_facets[id];
-                            append(id, face.geometry, face.boundary_group,
-                                asset->boundary_groups[face.boundary_group].name);
-                        }
+                        for (FacetId id = 0; id < asset->mesh.exterior_facets.size(); ++id)
+                            append(id, asset->mesh.exterior_facets[id].geometry);
                     }
                 },
                 component.asset);
@@ -203,7 +194,6 @@ namespace mhs::compiler {
                 throw std::invalid_argument(
                     "contact resistance requires two valid sorted component indices and a finite nonnegative value");
 
-        std::set<std::tuple<std::size_t, bool, core::EntityIndex, std::size_t, bool, core::EntityIndex>> warned;
         for (std::size_t axis = 0; axis < positive.size(); ++axis) {
             auto& index = positive[axis];
             for (auto& [coordinate, group] : index)
@@ -216,15 +206,6 @@ namespace mhs::compiler {
                         if (left.component_index == right.component_index)
                             return;
                         const auto l = left.component_index, r = right.component_index;
-                        if (left.outline || right.outline) {
-                            const auto key
-                                = std::tuple {l, left.outline, left.group_index, r, right.outline, right.group_index};
-                            if (warned.insert(key).second)
-                                MHS_LOG_WARN("Components {} ({}) and {} ({}): EROM surface is not connectable; thermal "
-                                             "contact is ignored",
-                                    l, left.name, r, right.name);
-                            return;
-                        }
                         for (const auto* side : {&left, &right})
                             cover(project.face_patches_[side->component_index][side->face_index], *side, cut,
                                 components[side->component_index].offset, project.contacts_.size());

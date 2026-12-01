@@ -11,7 +11,6 @@
 #include <set>
 #include <stdexcept>
 #include <string_view>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -163,28 +162,6 @@ namespace mhs::app::erom {
             return covered >= rect_area(region.bounds) * (1 - 1e-8);
         }
 
-        core::Vector<model::Facet> outline(core::Vector<model::Facet> facets)
-        {
-            for (const int lo : {0, 2}) {
-                const int other = 2 - lo;
-                auto key = [other](const Facet& f) {
-                    return std::tuple {f.axis, f.normal, f.coordinate, f.bounds[other], f.bounds[other + 1]};
-                };
-                std::ranges::stable_sort(facets, {}, [&](const Facet& f) { return std::pair {key(f), f.bounds[lo]}; });
-                core::Vector<Facet> merged;
-                for (const auto& f : facets) {
-                    if (!merged.empty() && key(merged.back()) == key(f)
-                        && merged.back().bounds[lo + 1] == f.bounds[lo]) {
-                        merged.back().bounds[lo + 1] = f.bounds[lo + 1];
-                        continue;
-                    }
-                    merged.push_back(f);
-                }
-                facets = std::move(merged);
-            }
-            return facets;
-        }
-
     } // namespace
 
     Prepared prepare(const FomDefinition& definition, const MeshSpec& input_mesh, const HtcRanges& ranges)
@@ -239,6 +216,8 @@ namespace mhs::app::erom {
         result.capacity = Eigen::Map<const Vector>(operators.C.values().data(), n);
         result.reference_temperature = model.reference_temperature;
         result.origin = bounds.min;
+        for (std::size_t axis = 0; axis < 3; ++axis)
+            result.extent[axis] = bounds.max[axis] - bounds.min[axis];
         result.fixed_diagonal = Vector::Zero(n);
         result.fixed_load = Vector::Zero(n);
         core::Vector<FrozenTrace> frozen(mesh.exterior_facets.size());
@@ -263,9 +242,7 @@ namespace mhs::app::erom {
                 continue;
             const bool trained = range != ranges.end();
             const auto& name = model.boundary_groups[surface].name;
-            const auto group = static_cast<BoundaryGroupId>(result.training.size());
-            const auto begin = static_cast<Eigen::Index>(result.interfaces.size());
-            core::Vector<Facet> geometry;
+            const auto begin = static_cast<FacetId>(result.facets.size());
             for (const auto id : facets) {
                 const auto& face = mesh.exterior_facets[id];
                 const auto& facet = face.geometry;
@@ -280,7 +257,10 @@ namespace mhs::app::erom {
                     const double ambient = field_value(htc.ambient_temperature, ctx);
                     if (h < 0)
                         throw std::invalid_argument("negative frozen HTC");
-                    result.interfaces.push_back({facet, resistance, group, h, ambient});
+                    result.facets.push_back(facet);
+                    result.R.push_back(resistance);
+                    result.default_htc.push_back(h);
+                    result.default_ambient.push_back(ambient);
                     result.boundary_cells.push_back(face.owner);
                     // A retained probe cannot depend on this trace. Use the
                     // cell value for irrelevant trained facets during reconstruction.
@@ -318,13 +298,10 @@ namespace mhs::app::erom {
                 frozen[id] = {evaluation, slope};
                 result.fixed_diagonal[face.owner] += evaluation.conductance;
                 result.fixed_load[face.owner] += evaluation.load;
-                geometry.push_back(facet);
             }
             if (trained)
-                result.training.push_back({{name, range->second.minimum, range->second.maximum}, begin,
-                    static_cast<Eigen::Index>(result.interfaces.size())});
-            else
-                result.outline.push_back({name, outline(std::move(geometry))});
+                result.training.push_back({name, range->second.minimum, range->second.maximum, begin,
+                    static_cast<FacetId>(result.facets.size())});
         }
         if (!result.fixed_diagonal.allFinite() || !result.fixed_load.allFinite())
             throw std::invalid_argument("nonfinite fixed boundary contribution");

@@ -43,7 +43,7 @@ namespace mhs::solver {
                         const auto* fom = std::get_if<std::shared_ptr<const Fom>>(&asset);
                         const double other_r = fom
                             ? boundary_resistance(**fom, other.face_index, other_temperature, time)
-                            : std::get<std::shared_ptr<const Erom>>(asset)->interfaces[other.face_index].resistance;
+                            : std::get<std::shared_ptr<const Erom>>(asset)->R[other.face_index];
                         trace.temperature = temperature
                             + (other_temperature - temperature) * r / contact_resistance(r, other_r, c.resistance);
                         area = c.area;

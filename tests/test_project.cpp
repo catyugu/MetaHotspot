@@ -1,11 +1,8 @@
 #include "compiler/fom_compiler.hpp"
 #include "compiler/project_compiler.hpp"
-#include "logging/logger.hpp"
 #include "solver/assembler.hpp"
 #include "solver/solver.hpp"
 #include <gtest/gtest.h>
-#include <spdlog/sinks/ostream_sink.h>
-#include <sstream>
 
 using namespace mhs;
 using namespace mhs::model;
@@ -30,12 +27,13 @@ namespace {
     std::shared_ptr<Erom> modal(double reference = 280, bool left_open = true)
     {
         auto e = std::make_shared<Erom>();
+        e->extent = {1, 1, 1};
         e->K = core::Matrix<double>(1, 1);
         e->C = core::Matrix<double>(1, 1);
         e->C(0, 0) = 2;
         e->B = core::Matrix<double>(1, 2);
         e->B(0, 0) = 1;
-        e->B(0, 1) = 2;
+        e->B(0, 1) = 1;
         e->L = core::Matrix<double>(2, 1);
         e->L(0, 0) = 1;
         e->L(1, 0) = 0.5;
@@ -45,15 +43,15 @@ namespace {
         const Facet right {Axis::X, 1, 1, {0, 1, 0, 1}};
         if (left_open) {
             e->Vb(1, 0) = 1;
-            e->interfaces.push_back({left, 0.25, 0, 2, 310});
-            e->boundary_groups.push_back({"left", 1, 10});
+            e->facets.push_back(left);
+            e->R.push_back(0.25);
+            e->surfaces.push_back({"left", 1, 10, 0, 1});
         }
-        else
-            e->outline.push_back({"left", {left}});
-        e->interfaces.push_back({right, 0.25, static_cast<BoundaryGroupId>(e->boundary_groups.size()), 1, 330});
-        e->boundary_groups.push_back({"right", 1, 10});
+        const auto begin = static_cast<FacetId>(e->facets.size());
+        e->facets.push_back(right);
+        e->R.push_back(0.25);
+        e->surfaces.push_back({"right", 1, 10, begin, begin + 1});
         e->reference_temperature = reference;
-        e->uniform_temperature_mode = {1};
         e->sources = {{"first"}, {"second"}};
         e->f = {0};
         e->output_offset = {0, 0};
@@ -64,6 +62,19 @@ namespace {
     template <typename Asset> ComponentInstance instance(std::shared_ptr<Asset> asset, Vec3 at = {})
     {
         return {at, std::move(asset), {}, {}};
+    }
+
+    ComponentInstance instance(std::shared_ptr<Erom> asset, Vec3 at = {})
+    {
+        using expression::CompiledExpression;
+        auto convection = [](double h, double ambient) {
+            return Convection {CompiledExpression::make_constant(h), CompiledExpression::make_constant(ambient)};
+        };
+        BoundaryOverrides boundaries;
+        if (asset->surfaces.size() == 2)
+            boundaries.push_back(convection(2, 310));
+        boundaries.push_back(convection(1, 330));
+        return {at, std::move(asset), {}, std::move(boundaries)};
     }
 } // namespace
 
@@ -159,55 +170,68 @@ TEST(Project, EromContactUsesModalOuterProductsAndInstanceSchedules)
     auto left = modal(280);
     auto right = modal(310);
     // Two contact patches share the same pair of modal blocks.
-    auto split = left->interfaces[1];
-    left->interfaces[1].facet.bounds[1] = split.facet.bounds[0] = 0.5;
-    left->interfaces.push_back(split);
-    left->Vb = core::Matrix<double>(3, 1);
-    left->Vb(0, 0) = 1;
-    left->Vb(1, 0) = left->Vb(2, 0) = 2;
-    right->Vb(0, 0) = -3;
+    auto split = left->facets[1];
+    left->facets[1].bounds[1] = split.bounds[0] = 0.5;
+    left->facets.push_back(split);
+    left->R.push_back(0.25);
+    left->surfaces[1].end = 3;
+    // Preserve the nontrivial modal outer-product coverage with a uniform
+    // first basis column and independent second modes.
+    for (auto* e : {left.get(), right.get()}) {
+        e->K = core::Matrix<double>(2, 2);
+        e->K(1, 1) = 1;
+        e->C = core::Matrix<double>(2, 2);
+        e->C(0, 0) = e->C(1, 1) = 2;
+        e->B = core::Matrix<double>(2, 2);
+        e->B(0, 0) = e->B(0, 1) = 1;
+        e->B(1, 0) = 0.5;
+        e->L = core::Matrix<double>(2, 2);
+        e->L(0, 0) = e->L(1, 0) = 1;
+        e->f = {0, 0};
+        e->Vb = core::Matrix<double>(e->facets.size(), 2);
+        for (std::size_t i = 0; i < e->facets.size(); ++i)
+            e->Vb(i, 0) = 1;
+    }
+    left->Vb(0, 1) = -1;
+    left->Vb(1, 1) = left->Vb(2, 1) = 2;
+    right->Vb(0, 1) = -3;
+    right->Vb(1, 1) = 1;
     auto l = instance(left), r = instance(right, {1, 0, 0});
     l.powers = {[](double t) { return 7 * t; }};
     const auto project = mhs::compiler::compile_project({{l, r}, {}});
     ASSERT_EQ(project.contacts().size(), 2u);
-    EXPECT_EQ(project.dof_count(), 2u);
-    const core::Vector<double> state {0, 0};
+    EXPECT_EQ(project.dof_count(), 4u);
+    const core::Vector<double> state(4);
     solver::ProjectAssembler assembler(project);
     const auto& ops = assembler.assemble(state, 2);
-    // A/Rsum=2 and the difference vector is (2, 3).
-    EXPECT_DOUBLE_EQ(ops.K.coeff(0, 1), 12);
-    EXPECT_DOUBLE_EQ(ops.K.coeff(1, 0), 12);
-    EXPECT_NEAR(ops.K.coeff(0, 0), 8 + 4.0 / 3, 1e-13);
-    EXPECT_NEAR(ops.K.coeff(1, 1), 18 + 0.8, 1e-13);
-    EXPECT_NEAR(ops.f[0], 14 + 30 * (4.0 / 3 + 4), 1e-12);
-    EXPECT_NEAR(ops.f[1], 20 * 0.8 + 30 * 6, 1e-12);
+    // A/Rsum=2 and the difference vector is (1, 2, -1, 3).
+    EXPECT_DOUBLE_EQ(ops.K.coeff(0, 2), -2);
+    EXPECT_DOUBLE_EQ(ops.K.coeff(0, 3), 6);
+    EXPECT_DOUBLE_EQ(ops.K.coeff(1, 2), -4);
+    EXPECT_DOUBLE_EQ(ops.K.coeff(1, 3), 12);
+    EXPECT_DOUBLE_EQ(ops.K.coeff(3, 1), 12);
+    EXPECT_NEAR(ops.K.coeff(0, 0), 2 + 4.0 / 3, 1e-13);
+    EXPECT_NEAR(ops.K.coeff(1, 1), 1 + 8 + 4.0 / 3, 1e-13);
+    EXPECT_NEAR(ops.K.coeff(2, 2), 2 + 0.8, 1e-13);
+    EXPECT_NEAR(ops.K.coeff(3, 3), 1 + 18 + 0.8, 1e-13);
+    EXPECT_NEAR(ops.f[0], 114, 1e-12);
+    EXPECT_NEAR(ops.f[1], 87, 1e-12);
+    EXPECT_NEAR(ops.f[2], -44, 1e-12);
+    EXPECT_NEAR(ops.f[3], 196, 1e-12);
     const auto& next = assembler.assemble(state, 3);
-    EXPECT_EQ(next.K.nnz(), 4u);
-    EXPECT_DOUBLE_EQ(next.K.coeff(0, 1), 12);
-    EXPECT_NEAR(next.f[0], 21 + 30 * (4.0 / 3 + 4), 1e-12);
-    EXPECT_NEAR(next.f[1], 20 * 0.8 + 30 * 6, 1e-12);
+    EXPECT_EQ(next.K.nnz(), 16u);
+    EXPECT_DOUBLE_EQ(next.K.coeff(1, 3), 12);
+    EXPECT_NEAR(next.f[0], 121, 1e-12);
+    EXPECT_NEAR(next.f[1], 90.5, 1e-12);
+    EXPECT_NEAR(next.f[2], -44, 1e-12);
+    EXPECT_NEAR(next.f[3], 196, 1e-12);
 }
 
-TEST(Project, UntrainedContactWarnsAndKeepsTheEnvironment)
+TEST(Project, UntrainedContactKeepsTheEnvironment)
 {
-    struct Capture {
-        std::ostringstream log;
-        std::shared_ptr<spdlog::sinks::sink> sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(log);
-        std::vector<spdlog::sink_ptr>& sinks = logger::detail::instance().sinks();
-        Capture() { sinks.push_back(sink); }
-        ~Capture() { sinks.pop_back(); }
-    } capture;
     const auto project
         = mhs::compiler::compile_project({{instance(cube()), instance(modal(280, false), {1, 0, 0})}, {}});
     EXPECT_TRUE(project.contacts().empty());
-#if MHS_LOG_COMPILED_LEVEL <= 3
-    const auto message = capture.log.str();
-    const auto warning = message.find("thermal contact is ignored");
-    ASSERT_NE(warning, std::string::npos);
-    EXPECT_EQ(message.find("thermal contact is ignored", warning + 1), std::string::npos);
-    EXPECT_NE(message.find("0 (boundary 1)"), std::string::npos);
-    EXPECT_NE(message.find("1 (left)"), std::string::npos);
-#endif
     const auto result = solver::solve(project);
     EXPECT_NEAR(result.state[0], 350, 1e-7);
 }
@@ -219,6 +243,6 @@ TEST(Project, RejectsOverlappingContactsAndInvalidInterfaceGroups)
         mhs::compiler::compile_project({{instance(fom), instance(fom, {1, 0, 0}), instance(fom, {1, 0.2, 0})}, {}}),
         std::invalid_argument);
     auto e = modal();
-    e->interfaces[1].boundary_group = 0;
+    e->surfaces[1].begin = 0;
     EXPECT_THROW(mhs::compiler::compile_project({{instance(e)}, {}}), std::invalid_argument);
 }

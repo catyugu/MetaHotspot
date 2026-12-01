@@ -15,35 +15,24 @@ namespace mhs::model {
         std::optional<Vec3> point; // component coordinates; absent for averaged outputs
     };
 
-    struct EromBoundaryGroup {
+    struct EromSurface {
         std::string name;
         double minimum, maximum;
-    };
-
-    struct EromInterface {
-        Facet facet;
-        double resistance; // m² K/W
-        BoundaryGroupId boundary_group;
-        double default_coefficient = 0; // W/(m² K)
-        double default_ambient = 300; // K
-    };
-
-    struct EromOutline {
-        std::string name;
-        core::Vector<Facet> facets;
+        FacetId begin, end; // contiguous range in facets, R and Vb
     };
 
     struct Erom {
+        Vec3 extent {}; // local AABB is [0, extent]
+
         core::Matrix<double> K, C, B, L, Vb;
         core::Vector<double> f; // projected fixed thermal load
         core::Vector<double> output_offset; // affine temperature reconstruction offset
-        core::Vector<EromInterface> interfaces; // indexed by Vb row
-        core::Vector<EromBoundaryGroup> boundary_groups; // connectable HTC groups, indexed by BoundaryGroupId
-        core::Vector<EromOutline> outline; // untrained groups used only for contact diagnostics
+        core::Vector<Facet> facets; // indexed by Vb row
+        core::Vector<double> R; // area-specific half-cell resistance, indexed by facet
+        core::Vector<EromSurface> surfaces; // indexed by instance boundary group
         core::Vector<EromSource> sources;
         core::Vector<EromOutput> outputs;
         double reference_temperature = 300;
-        core::Vector<double> uniform_temperature_mode; // q_initial = (T_initial - T_ref) * mode
     };
 
     void validate_erom(const Erom& erom);

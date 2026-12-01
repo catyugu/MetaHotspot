@@ -26,7 +26,8 @@ namespace mhs::model {
         std::variant<std::shared_ptr<const Fom>, std::shared_ptr<const Erom>> asset;
         // Indexed by SourceId; empty schedules supply zero power.
         core::Vector<std::function<double(double)>> powers;
-        BoundaryOverrides boundaries; // indexed by BoundaryGroupId; unset entries retain asset laws
+        BoundaryOverrides
+            boundaries; // indexed by boundary group; unset FOM entries retain laws, unset EROM surfaces are adiabatic
     };
 
     struct ProjectDefinition {
@@ -37,7 +38,7 @@ namespace mhs::model {
 
     struct ContactSide {
         std::size_t component_index; // index in Project::components()
-        core::EntityIndex face_index; // FOM facet index or EROM interface index
+        core::EntityIndex face_index; // component-local facet index
     };
 
     struct Contact {

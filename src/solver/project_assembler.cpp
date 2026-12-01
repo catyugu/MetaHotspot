@@ -85,7 +85,7 @@ namespace mhs::solver {
             if (thermal_[i])
                 return thermal_[i]->resistance(side.face_index);
             const auto& erom = *std::get<std::shared_ptr<const Erom>>(project_.components()[i].asset);
-            return erom.interfaces[side.face_index].resistance;
+            return erom.R[side.face_index];
         };
         for (const auto& c : project_.contacts()) {
             const auto left = contact_side(project_, c.left);
@@ -196,25 +196,21 @@ namespace mhs::solver {
                 for (std::size_t j = 0; j < e.K.rows(); ++j)
                     operators_.f[offset + j] += e.B(j, s) * power;
             }
-            for (core::EntityIndex interface_index = 0; interface_index < e.interfaces.size(); ++interface_index) {
-                const auto& face = e.interfaces[interface_index];
-                const auto* law = boundary_override(component.boundaries, face.boundary_group);
-                if (law ? is_adiabatic(*law) : face.default_coefficient == 0)
+            for (BoundaryGroupId group = 0; group < e.surfaces.size(); ++group) {
+                const auto* law = boundary_override(component.boundaries, group);
+                if (!law || is_adiabatic(*law))
                     continue;
-                const Side side {offset, e.Vb.row(interface_index), e.reference_temperature};
-                const double temperature = law ? side.temperature(state) : 0;
-                const auto [g, load]
-                    = boundary_terms(face.facet, project_.face_patches(i, interface_index), [&](const Facet& patch) {
-                          if (law)
-                              return evaluate_boundary(*law, patch, temperature, time, face.resistance);
-                          const double g
-                              = convection_conductance(patch.area(), face.default_coefficient, face.resistance);
-                          return BoundaryEvaluation {.conductance = g, .load = g * face.default_ambient};
-                      });
-                if (g != 0)
-                    add_block(operators_.K, side, side, g);
-                if (const double rhs = load - g * side.reference; rhs != 0)
-                    add_load(operators_.f, side, rhs);
+                const auto& surface = e.surfaces[group];
+                for (FacetId id = surface.begin; id < surface.end; ++id) {
+                    const Side side {offset, e.Vb.row(id), e.reference_temperature};
+                    const double temperature = side.temperature(state);
+                    const auto [g, load] = boundary_terms(e.facets[id], project_.face_patches(i, id),
+                        [&](const Facet& patch) { return evaluate_boundary(*law, patch, temperature, time, e.R[id]); });
+                    if (g != 0)
+                        add_block(operators_.K, side, side, g);
+                    if (const double rhs = load - g * side.reference; rhs != 0)
+                        add_load(operators_.f, side, rhs);
+                }
             }
         }
 

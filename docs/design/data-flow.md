@@ -7,7 +7,7 @@
 | `FomDefinition` | 几何、材料、热源、边界、探针和参考温度 | 可变输入；由 XML reader 或 C/Python 构造接口填充 |
 | `mhs::model::Fom` | 共形网格、材料与积分数据、编译表达式和冻结流场 | `compile_fom` 的独立结果；供重复装配和求解使用 |
 | `Operators {K, C, f}` | 当前状态和时刻的线性化系统 `C dx/dt + K x = f` | 热求解工作区持有；重复装配只刷新数值，单次导出独立拥有 |
-| `Erom` | 模态算子、可连接 HTC 接口、诊断轮廓、源、输出及初态 | `.mherom` 读取后不可变、可共享 |
+| `Erom` | 模态算子、局部 AABB、可连接 Surface/Facet、热源及输出 | XML v2 读取后不可变、可共享 |
 | `ProjectDefinition` | FOM/EROM 资产实例、平移、源功率与表面条件覆盖、接触热阻 | 可变工程输入 |
 | `Project` | 只读实例、自由度偏移、共享面片分割及逐 Facet 索引 | `compiler::compile_project` 的独立结果 |
 | `Solution` | 最终混合状态、可选状态历史和 `OutputTrace` | 独立拥有求解结果 |
@@ -43,13 +43,13 @@
 
 FOM 的 `ExteriorFacet` 保存几何、所属单元和热边界组。`boundary_offsets` 给出每个有效单元的连续 FacetId 区间。
 
-`ComponentInstance` 保存 `shared_ptr<const Fom/Erom>` variant、平移和稠密可选实例覆盖；组件身份统一为 `components` 数组下标。FOM 的源表达式归资产；EROM 的 `powers` 以 SourceId 替换指定源的默认瓦数，其他源保持默认值，覆盖不叠加。`boundaries` 以 BoundaryGroupId 替换未被接触覆盖部分的环境条件，不修改共享资产。
+`ComponentInstance` 保存 `shared_ptr<const Fom/Erom>` variant、平移和稠密可选实例覆盖；组件身份统一为 `components` 数组下标。FOM 的源表达式归资产；EROM 的 `powers` 以 SourceId 指定总功率，未指定的源为零。`boundaries` 以 BoundaryGroupId 指定未被接触覆盖部分的环境条件，FOM 未覆盖的边界沿用资产条件，EROM 未指定的表面绝热，不修改共享资产。
 
-`compile_project` 按轴、平面和切向空间索引匹配相反法向的外表面。`Contact` 保存两侧索引、接触面积和热阻。每个被分割的面保存一份组件局部坐标下的 `FacePatch` 序列，接触面片携带对应的接触下标，供边界装配和探针重建共用。工程对每个接触面片只装配一次。接触未训练 EROM 轮廓时，编译器记录去重的日志警告，双方继续施加各自的环境条件。
+`compile_project` 按轴、平面和切向空间索引匹配相反法向的外表面。`Contact` 保存两侧索引、接触面积和热阻。每个被分割的面保存一份组件局部坐标下的 `FacePatch` 序列，接触面片携带对应的接触下标，供边界装配和探针重建共用。工程对每个接触面片只装配一次。EROM 仅保存可连接表面的 Facet；非训练表面的贡献已固化在降阶算子中，不参与接触匹配或诊断。
 
-`ThermalAssembler` 组装 FOM 内部与剩余外边界，`ProjectAssembler` 合并组件算子并用两侧温度映射装配接触。FOM 外部接触采用法向半单元 `d/k`，内部流固面另用冻结流场的膜阻；跨组件接触不承担水力连通或流固膜模型推断。单 FOM 工程直接返回局部装配结果。全局 CSR 模式用连续缓冲区两遍构建；纯 EROM 工程缓存不随状态、时间变化的接触算子，混合工程保留逐次求值的 FOM 热阻。
+`ThermalAssembler` 组装 FOM 内部与剩余外边界，`ProjectAssembler` 合并组件算子并用两侧温度映射装配接触。FOM 外部接触采用法向半单元 `d/k`，内部流固面另用冻结流场的膜阻；跨组件接触不承担水力连通或流固膜模型推断。单 FOM 工程直接返回局部装配结果。全局 CSR 模式用连续缓冲区两遍构建；EROM 使用保存的连续半单元热阻向量 `R`，FOM 保留逐次求值的热阻。
 
-观察量在 `project_output.cpp` 单独计算，不读取装配器上次求值的状态。求解入口将均匀初温填入 FOM 状态，并按 EROM 的均匀温度模态和参考温度生成模态初态。调用者也可给出完整初态。所有 `OutputTrace` 共用 `snapshot_times`，由 `(组件下标, OutputId)` 查询。C++ 的 `SolveOptions::store_snapshot_states=false` 可只保留时间、输出轨迹和最终状态；默认仍保存全状态历史，C/Python 结果契约不变。
+观察量在 `project_output.cpp` 单独计算，不读取装配器上次求值的状态。求解入口将均匀初温填入 FOM 状态，并将 EROM 第一模态坐标设为初温与参考温度之差，其余坐标为零。调用者也可给出完整初态。所有 `OutputTrace` 共用 `snapshot_times`，由 `(组件下标, OutputId)` 查询。C++ 的 `SolveOptions::store_snapshot_states=false` 可只保留时间、输出轨迹和最终状态；默认仍保存全状态历史，C/Python 结果契约不变。
 
 ## 输入与数组约定
 
@@ -58,7 +58,7 @@ FOM 的 `ExteriorFacet` 保存几何、所属单元和热边界组。`boundary_o
 - 面片面积由切向区间长度相乘得到，单元至面的距离为法向半边长。同一单元侧面可有多个外部 Facet。跨组件非匹配表面按共面矩形交集建立接触面片。
 - 几何、材料、`K/C/f`、`state` 和 `state_history` 按 CellId 排列。Python `Solution.state` 和 `state_history` 返回对应数组。
 - `FomDefinition::sources` 每项包含名称和体积功率密度表达式。`Compiled.source_operator(state, time)` 按物理源返回稀疏功率列。
-- 原生 EROM 提取接收 FOM 热边界组索引及各组 HTC 范围。每个可连接接口记录几何、半单元热阻 $R_f$ 和所属组索引，`Vb` 行按接口索引排列。训练和装配逐面计算精确 HTC 导通率 $A_f h/(1+R_f h)$。
+- 原生 EROM 提取接收 FOM 热边界组索引及各组 HTC 范围。每个 Surface 记录 HTC 范围及连续 Facet 区间；`facets`、`R` 和 `Vb` 的行共享全局 FacetId。几何坐标以有效网格 AABB 最小角为原点，资产显式保存 AABB 尺寸。训练和装配逐面计算精确 HTC 导通率 $A_f h/(1+R_f h)$。
 
 函数在编译阶段统一构造求值器：分段线性要求至少两个点，按横坐标排序，并拒绝重复横坐标和非有限值；周期分段常数要求非空值和有限正周期。表达式解析失败立即抛出异常，不保存失败求值器。所有探针值共用 `Solution::snapshot_times`；XML 输出显式接收这份时间序列。
 

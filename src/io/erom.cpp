@@ -149,7 +149,7 @@ namespace mhs::io {
         const auto* root = doc.RootElement();
         require(
             root && std::string_view(root->Name()) == "Erom" && !root->NextSiblingElement(), "invalid root element");
-        require(attribute(*root, "version") == "1", "unsupported version");
+        require(attribute(*root, "version") == "2", "unsupported version");
         auto e = std::make_shared<Erom>();
         e->reference_temperature = number<double>(contents(child(*root, "ReferenceTemperature")));
         const auto& operators = child(*root, "Operators");
@@ -158,31 +158,27 @@ namespace mhs::io {
         e->B = matrix(child(operators, "B"));
         e->L = matrix(child(operators, "L"));
         e->Vb = matrix(child(operators, "Vb"));
+        e->R = vector(child(operators, "R"));
         e->f = vector(child(operators, "FixedLoad"));
         e->output_offset = vector(child(operators, "OutputOffset"));
-        e->uniform_temperature_mode = vector(child(*root, "UniformTemperatureMode"));
-
-        records(child(*root, "BoundaryGroups"), "BoundaryGroup", [&](const auto& element) {
-            require(count(element, "id") == e->boundary_groups.size(), "invalid boundary group id");
-            e->boundary_groups.push_back(
-                {std::string(attribute(element, "name")), scalar(element, "htcMin"), scalar(element, "htcMax")});
+        const auto& geometry = child(*root, "Geometry");
+        const auto& aabb = child(geometry, "AABB");
+        e->extent = {scalar(aabb, "maxX"), scalar(aabb, "maxY"), scalar(aabb, "maxZ")};
+        records(child(geometry, "Surfaces"), "Surface", [&](const auto& element) {
+            const auto begin = static_cast<FacetId>(e->facets.size());
+            records(element, "Facet", [&](const auto& face) {
+                require(e->facets.size() + 1 < core::invalid_id, "too many facets");
+                e->facets.push_back(facet(face));
+            });
+            e->surfaces.push_back({std::string(attribute(element, "name")), scalar(element, "htcMin"),
+                scalar(element, "htcMax"), begin, static_cast<FacetId>(e->facets.size())});
         });
-        records(child(*root, "Interfaces"), "Interface", [&](const auto& element) {
-            const auto group = count(element, "boundary");
-            require(group < e->boundary_groups.size() && group < core::invalid_id, "invalid interface surface");
-            e->interfaces.push_back({facet(element), scalar(element, "resistance"), static_cast<BoundaryGroupId>(group),
-                scalar(element, "defaultHtc"), scalar(element, "ambientTemperature")});
-        });
-        records(child(*root, "Outline"), "Group", [&](const auto& element) {
-            EromOutline group {std::string(attribute(element, "name")), {}};
-            records(element, "Facet", [&](const auto& geometry) { group.facets.push_back(facet(geometry)); });
-            e->outline.push_back(std::move(group));
-        });
-        records(child(*root, "Sources"), "Source", [&](const auto& element) {
+        const auto& channels = child(*root, "Channels");
+        records(child(channels, "Sources"), "Source", [&](const auto& element) {
             require(count(element, "id") == e->sources.size(), "invalid source id");
             e->sources.push_back({std::string(attribute(element, "name"))});
         });
-        records(child(*root, "Outputs"), "Output", [&](const auto& element) {
+        records(child(channels, "Outputs"), "Output", [&](const auto& element) {
             require(count(element, "id") == e->outputs.size(), "invalid output id");
             EromOutput output {std::string(attribute(element, "name")), std::nullopt};
             if (element.Attribute("x") || element.Attribute("y") || element.Attribute("z"))
