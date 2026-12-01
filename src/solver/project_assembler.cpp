@@ -204,10 +204,8 @@ namespace mhs::solver {
                 for (FacetId id = surface.begin; id < surface.end; ++id) {
                     const Side side {offset, e.Vb.row(id), e.reference_temperature};
                     const double temperature = side.temperature(state);
-                    const auto [g, load]
-                        = boundary_terms(e.facets[id], project_.face_patches(i, id), [&](const Facet& patch) {
-                              return evaluate_boundary(*law, patch, temperature, time, e.R[id]);
-                          });
+                    const auto [g, load] = boundary_terms(e.facets[id], project_.face_patches(i, id),
+                        [&](const Facet& patch) { return evaluate_boundary(*law, patch, temperature, time, e.R[id]); });
                     if (g != 0)
                         add_block(operators_.K, side, side, g);
                     if (const double rhs = load - g * side.reference; rhs != 0)

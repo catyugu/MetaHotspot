@@ -26,7 +26,8 @@ namespace mhs::model {
         std::variant<std::shared_ptr<const Fom>, std::shared_ptr<const Erom>> asset;
         // Indexed by SourceId; empty schedules supply zero power.
         core::Vector<std::function<double(double)>> powers;
-        BoundaryOverrides boundaries; // indexed by boundary group; unset FOM entries retain laws, unset EROM surfaces are adiabatic
+        BoundaryOverrides
+            boundaries; // indexed by boundary group; unset FOM entries retain laws, unset EROM surfaces are adiabatic
     };
 
     struct ProjectDefinition {

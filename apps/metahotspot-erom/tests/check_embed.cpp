@@ -57,8 +57,7 @@ namespace {
     {
         check(e.K.rows() == 3 && e.C.rows() == 3 && e.Vb.rows() == 4 && e.B.cols() == 2 && e.L.rows() == 3,
             "wrong matrix dimensions");
-        check(e.extent == Vec3 {3, 1, 1} && e.surfaces.size() == 2 && e.facets.size() == 4,
-            "wrong AABB or surfaces");
+        check(e.extent == Vec3 {3, 1, 1} && e.surfaces.size() == 2 && e.facets.size() == 4, "wrong AABB or surfaces");
         check(e.surfaces[0].name == "upstream" && e.surfaces[0].begin == 0 && e.surfaces[0].end == 2
                 && e.surfaces[1].begin == 2 && e.surfaces[1].end == 4,
             "wrong facet ownership");
@@ -114,9 +113,8 @@ namespace {
         matrix(before.B, after.B);
         matrix(before.L, after.L);
         matrix(before.Vb, after.Vb);
-        check(before.f == after.f && before.output_offset == after.output_offset
-                && before.R == after.R && before.extent == after.extent
-                && before.reference_temperature == after.reference_temperature,
+        check(before.f == after.f && before.output_offset == after.output_offset && before.R == after.R
+                && before.extent == after.extent && before.reference_temperature == after.reference_temperature,
             "XML vector or reference changed");
         check(before.facets.size() == after.facets.size() && before.surfaces.size() == after.surfaces.size()
                 && before.sources.size() == after.sources.size() && before.outputs.size() == after.outputs.size(),
@@ -128,8 +126,8 @@ namespace {
         for (std::size_t i = 0; i < before.surfaces.size(); ++i) {
             const auto& a = before.surfaces[i];
             const auto& b = after.surfaces[i];
-            check(a.name == b.name && a.minimum == b.minimum && a.maximum == b.maximum
-                    && a.begin == b.begin && a.end == b.end,
+            check(a.name == b.name && a.minimum == b.minimum && a.maximum == b.maximum && a.begin == b.begin
+                    && a.end == b.end,
                 "XML surface changed");
         }
         for (std::size_t i = 0; i < before.sources.size(); ++i)
@@ -235,8 +233,8 @@ namespace {
         sink.thermal_boundaries = {{{{Axis::X, 1, {0, 1, 0, 1}}}, DirichletBoundary {"288"}}};
         auto body = std::make_shared<const Fom>(compiler::compile_fom(sink, {{0, 1}, {0, 1}, {0, 1}}));
         ComponentInstance external {{3, 0, 0}, body, {}, {}};
-        ComponentInstance package {{}, e, {[](double) { return 5.; }, [](double) { return 8.; }},
-            {convection(3, 299), convection(4, 302)}};
+        ComponentInstance package {
+            {}, e, {[](double) { return 5.; }, [](double) { return 8.; }}, {convection(3, 299), convection(4, 302)}};
         const auto mixed = mhs::compiler::compile_project({{package, external}, {}});
         const auto full = mhs::compiler::compile_project({{{{}, fom, {}, {}}, external}, {}});
         check(mixed.dof_count() == 4 && full.dof_count() == 7 && mixed.contacts().size() == 2,
@@ -328,9 +326,10 @@ namespace {
         const auto passive = mhs::io::read_erom(path);
         check(passive->sources.empty() && passive->outputs.empty() && passive->B.cols() == 0 && passive->L.rows() == 0,
             "expected empty source and output channels");
-        check(
-            solver::solve(compiler::compile_project({{{{}, passive, {}, {convection(3, 299), convection(4, 302)}}}, {}}))
-                .converged, "passive solve failed");
+        check(solver::solve(
+                  compiler::compile_project({{{{}, passive, {}, {convection(3, 299), convection(4, 302)}}}, {}}))
+                  .converged,
+            "passive solve failed");
         check_frozen(path);
         for (auto variant : {"trace", "empty"}) {
             bool rejected = false;

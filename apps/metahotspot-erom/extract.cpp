@@ -155,8 +155,7 @@ namespace mhs::app::erom {
                     }
                     const auto& group = project.training[i];
                     for (auto id = group.begin; id < group.end; ++id) {
-                        const double delta
-                            = defaults ? project.default_ambient[id] - project.reference_temperature : 1;
+                        const double delta = defaults ? project.default_ambient[id] - project.reference_temperature : 1;
                         const double power = closure[id] * delta;
                         rhs[project.boundary_cells[id]] += power;
                         load.noalias() += power * boundary.row(id).transpose();
