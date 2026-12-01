@@ -27,8 +27,7 @@ namespace mhs::app::erom {
             // block represents centered responses in its orthogonal complement.
             Eigen::HouseholderQR<Matrix> qr(centered);
             const auto r = std::min(n - 1, count - 1);
-            const Matrix triangular = qr.matrixQR().block(1, 1, r, count - 1)
-                                          .template triangularView<Eigen::Upper>();
+            const Matrix triangular = qr.matrixQR().block(1, 1, r, count - 1).template triangularView<Eigen::Upper>();
             Eigen::JacobiSVD<Matrix> svd(triangular, Eigen::ComputeThinU);
             if (svd.info() != Eigen::Success)
                 throw std::runtime_error("response SVD did not converge");
@@ -45,10 +44,9 @@ namespace mhs::app::erom {
         }
         // All columns have the same norm; the first is exactly one in every cell.
         if (!result.allFinite()
-            || ((result.transpose() * result) / static_cast<double>(n)
-                    - Matrix::Identity(result.cols(), result.cols()))
-                       .cwiseAbs()
-                       .maxCoeff()
+            || ((result.transpose() * result) / static_cast<double>(n) - Matrix::Identity(result.cols(), result.cols()))
+                    .cwiseAbs()
+                    .maxCoeff()
                 > 1e-8)
             throw std::runtime_error("invalid reduced basis orthogonality");
         return result;
