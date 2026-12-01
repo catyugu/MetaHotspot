@@ -227,7 +227,10 @@ namespace mhs::app::erom {
         C = ((C + C.transpose()) * 0.5).eval();
         K = ((K + K.transpose()) * 0.5).eval();
         K.diagonal() = K.diagonal().cwiseMax(0.0);
-        const Matrix B = basis.transpose() * project.B, L = project.L * basis;
+        Matrix B = basis.transpose() * project.B;
+        // Each source column distributes exactly one watt over its active volume.
+        B.row(0).setOnes();
+        const Matrix L = project.L * basis;
         const Vector fixed_load = basis.transpose() * project.fixed_load;
         const Matrix boundary = basis(project.boundary_cells, Eigen::placeholders::all);
         statistics.output_error

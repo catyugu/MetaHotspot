@@ -1,10 +1,11 @@
 # Mixed projects and EROM extraction
 
 The C++ SDK compiles projects from reusable FOM and EROM assets. Each component
-is identified by its array index and stores a translation and optional surface laws (unset EROM surfaces are adiabatic). An EROM instance can
-also set a time-dependent power in watts for each source ID; omitted schedules supply zero power. FOM source and
-material expressions use the FOM's local coordinates. Surface laws use the
-local quadrature point on each exposed patch.
+is identified by its array index and stores a translation and optional surface
+laws (unset EROM surfaces are adiabatic). An EROM instance can also set a
+time-dependent power in watts for each source ID; omitted schedules supply
+zero power. FOM source and material expressions use the FOM's local
+coordinates. Surface laws use the local quadrature point on each exposed patch.
 
 ```cpp
 #include "compiler/project_compiler.hpp"
@@ -38,13 +39,16 @@ stores the matched area and identifies both sides by component and face index
 component-local rectangles for each partitioned face, with a contact index on
 each connected patch. A connected patch
 replaces the environment over its covered area. The remaining area keeps the
-surface's environment. Each FOM exterior facet carries its thermal boundary group index. Instance overrides use `BoundaryGroupId`, indexing EROM surfaces in file order.
-Untrained EROM surfaces have no contact geometry and cannot be coupled. Fluid advection and
-hydraulic boundary terms operate within the individual FOM.
+surface's environment. Each FOM exterior facet carries its thermal boundary
+group index. Instance overrides use `BoundaryGroupId`, indexing EROM surfaces
+in file order. Untrained EROM surfaces have no contact geometry and cannot be
+coupled. Fluid advection and hydraulic boundary terms operate within the
+individual FOM.
 
 An EROM starts at zero modal state when the study uses its reference
-temperature. For a different uniform initial temperature, the solver sets the first modal coordinate to the temperature difference and all others to zero. The caller may also
-supply an explicit project initial state. FOM and EROM instances share the
+temperature. For a different uniform initial temperature, the solver sets
+the first modal coordinate to the temperature difference and all others to
+zero. The caller may also supply an explicit project initial state. FOM and EROM instances share the
 same output timeline. `Solution::output_traces`
 contains `OutputTrace` values keyed by component and output ID. Set the C++ option
 `store_snapshot_states=false` to retain these traces and the final state without
@@ -140,8 +144,9 @@ power schedules default to zero.
 All requested point probes use the frozen FOM Green–Gauss and boundary trace
 reconstruction. Their affine output offsets retain fixed boundary effects.
 Probes outside the active model or depending directly on a replaceable
-boundary trace are rejected with their names. After extraction, facet and probe coordinates are translated by the active model's AABB
-minimum; the AABB extent is retained, but no rotation, scaling or original origin is stored.
+boundary trace are rejected with their names. After extraction, facet and
+probe coordinates are translated by the active model's AABB minimum; the
+AABB extent is retained, but no rotation, scaling or original origin is stored.
 
 Extraction uses the Extended-FANTASTIC response-space algorithm. Physical
 heat-source columns and a nonzero frozen fixed load drive training. A passive
@@ -164,9 +169,11 @@ cells. The same law supplies ambient loads and the endpoint operators for
 spectral estimation. The application-local `ReusableAmg` builds at most one
 lower-HTC hierarchy per active shift and shares it across all inputs and HTC
 samples at that shift. CG checks its true relative residual using the current
-matrix. Final compression uses centered, normalized responses, thin QR and a
-small SVD, followed by a first basis column of ones and uniform scaling of the remaining orthogonal columns. Extraction statistics
-include the number of response solves, AMG setups and CG iterations.
+matrix. Final compression uses centered, normalized responses and a thin QR
+with the uniform mode as the first column. The small SVD compresses the
+orthogonal complement. All basis columns are scaled equally so that the
+first is exactly one in every cell. Extraction statistics include the number
+of response solves, AMG setups and CG iterations.
 
 The one caller-supplied tolerance controls response residuals, basis
 compression and sampled output acceptance. Output validation uses independent
@@ -221,8 +228,8 @@ Interface cell-side temperature is `T_ref + Vb q`; output temperature is
 `T_ref + L q + OutputOffset`. Fixed contributions remain in K and f regardless
 of how the package is placed. The reader checks version, fields, counts,
 finite data, dimensions, positive-definite C, positive-semidefinite K, facet
-geometry and references. Legacy binary and XML v1 assets are unsupported and must be
-re-extracted. The sampled validation tolerance is not a rigorous guarantee of
+geometry and references. Legacy binary and XML v1 assets are unsupported and
+must be re-extracted. The sampled validation tolerance is not a rigorous guarantee of
 all transient trajectories or arbitrary embedded boundary conditions.
 
 FloTHERM exports use a separate format. See

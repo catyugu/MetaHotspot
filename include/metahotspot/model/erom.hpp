@@ -22,7 +22,7 @@ namespace mhs::model {
     };
 
     struct Erom {
-        Vec3 extent; // local AABB is [0, extent]
+        Vec3 extent {}; // local AABB is [0, extent]
 
         core::Matrix<double> K, C, B, L, Vb;
         core::Vector<double> f; // projected fixed thermal load

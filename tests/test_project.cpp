@@ -175,28 +175,56 @@ TEST(Project, EromContactUsesModalOuterProductsAndInstanceSchedules)
     left->facets.push_back(split);
     left->R.push_back(0.25);
     left->surfaces[1].end = 3;
-    left->Vb = core::Matrix<double>(3, 1);
-    left->Vb(0, 0) = left->Vb(1, 0) = left->Vb(2, 0) = 1;
+    // Preserve the nontrivial modal outer-product coverage with a uniform
+    // first basis column and independent second modes.
+    for (auto* e : {left.get(), right.get()}) {
+        e->K = core::Matrix<double>(2, 2);
+        e->K(1, 1) = 1;
+        e->C = core::Matrix<double>(2, 2);
+        e->C(0, 0) = e->C(1, 1) = 2;
+        e->B = core::Matrix<double>(2, 2);
+        e->B(0, 0) = e->B(0, 1) = 1;
+        e->B(1, 0) = 0.5;
+        e->L = core::Matrix<double>(2, 2);
+        e->L(0, 0) = e->L(1, 0) = 1;
+        e->f = {0, 0};
+        e->Vb = core::Matrix<double>(e->facets.size(), 2);
+        for (std::size_t i = 0; i < e->facets.size(); ++i)
+            e->Vb(i, 0) = 1;
+    }
+    left->Vb(0, 1) = -1;
+    left->Vb(1, 1) = left->Vb(2, 1) = 2;
+    right->Vb(0, 1) = -3;
+    right->Vb(1, 1) = 1;
     auto l = instance(left), r = instance(right, {1, 0, 0});
     l.powers = {[](double t) { return 7 * t; }};
     const auto project = mhs::compiler::compile_project({{l, r}, {}});
     ASSERT_EQ(project.contacts().size(), 2u);
-    EXPECT_EQ(project.dof_count(), 2u);
-    const core::Vector<double> state {0, 0};
+    EXPECT_EQ(project.dof_count(), 4u);
+    const core::Vector<double> state(4);
     solver::ProjectAssembler assembler(project);
     const auto& ops = assembler.assemble(state, 2);
-    // A/Rsum=2 and the difference vector is (1, -1).
-    EXPECT_DOUBLE_EQ(ops.K.coeff(0, 1), -2);
-    EXPECT_DOUBLE_EQ(ops.K.coeff(1, 0), -2);
+    // A/Rsum=2 and the difference vector is (1, 2, -1, 3).
+    EXPECT_DOUBLE_EQ(ops.K.coeff(0, 2), -2);
+    EXPECT_DOUBLE_EQ(ops.K.coeff(0, 3), 6);
+    EXPECT_DOUBLE_EQ(ops.K.coeff(1, 2), -4);
+    EXPECT_DOUBLE_EQ(ops.K.coeff(1, 3), 12);
+    EXPECT_DOUBLE_EQ(ops.K.coeff(3, 1), 12);
     EXPECT_NEAR(ops.K.coeff(0, 0), 2 + 4.0 / 3, 1e-13);
-    EXPECT_NEAR(ops.K.coeff(1, 1), 2 + 0.8, 1e-13);
-    EXPECT_NEAR(ops.f[0], 14 + 30 * (4.0 / 3 + 2), 1e-12);
-    EXPECT_NEAR(ops.f[1], 20 * 0.8 - 30 * 2, 1e-12);
+    EXPECT_NEAR(ops.K.coeff(1, 1), 1 + 8 + 4.0 / 3, 1e-13);
+    EXPECT_NEAR(ops.K.coeff(2, 2), 2 + 0.8, 1e-13);
+    EXPECT_NEAR(ops.K.coeff(3, 3), 1 + 18 + 0.8, 1e-13);
+    EXPECT_NEAR(ops.f[0], 114, 1e-12);
+    EXPECT_NEAR(ops.f[1], 87, 1e-12);
+    EXPECT_NEAR(ops.f[2], -44, 1e-12);
+    EXPECT_NEAR(ops.f[3], 196, 1e-12);
     const auto& next = assembler.assemble(state, 3);
-    EXPECT_EQ(next.K.nnz(), 4u);
-    EXPECT_DOUBLE_EQ(next.K.coeff(0, 1), -2);
-    EXPECT_NEAR(next.f[0], 21 + 30 * (4.0 / 3 + 2), 1e-12);
-    EXPECT_NEAR(next.f[1], 20 * 0.8 - 30 * 2, 1e-12);
+    EXPECT_EQ(next.K.nnz(), 16u);
+    EXPECT_DOUBLE_EQ(next.K.coeff(1, 3), 12);
+    EXPECT_NEAR(next.f[0], 121, 1e-12);
+    EXPECT_NEAR(next.f[1], 90.5, 1e-12);
+    EXPECT_NEAR(next.f[2], -44, 1e-12);
+    EXPECT_NEAR(next.f[3], 196, 1e-12);
 }
 
 TEST(Project, UntrainedContactKeepsTheEnvironment)
