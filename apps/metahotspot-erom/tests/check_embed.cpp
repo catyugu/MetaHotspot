@@ -57,27 +57,24 @@ namespace {
     {
         check(e.K.rows() == 3 && e.C.rows() == 3 && e.Vb.rows() == 4 && e.B.cols() == 2 && e.L.rows() == 3,
             "wrong matrix dimensions");
-        check(e.boundary_groups.size() == 2 && e.outline.size() == 1 && e.outline[0].facets.size() == 4,
-            "wrong HTC groups or outline");
-        check(e.boundary_groups[0].name == "upstream" && e.interfaces.size() == 4 && e.interfaces[0].boundary_group == 0
-                && e.interfaces[1].boundary_group == 0 && e.interfaces[2].boundary_group == 1
-                && e.interfaces[3].boundary_group == 1,
+        check(e.extent == Vec3 {3, 1, 1} && e.surfaces.size() == 2 && e.facets.size() == 4,
+            "wrong AABB or surfaces");
+        check(e.surfaces[0].name == "upstream" && e.surfaces[0].begin == 0 && e.surfaces[0].end == 2
+                && e.surfaces[1].begin == 2 && e.surfaces[1].end == 4,
             "wrong facet ownership");
         check(e.sources[0].name == "heater A" && e.sources[1].name == "heater B" && e.outputs[0].name == "off center"
                 && !e.outputs[1].point && !e.outputs[2].point,
             "wrong source or output identity");
-        near(e.interfaces[0].default_coefficient, 3);
-        near(e.interfaces[2].default_ambient, 302);
         for (const auto value : e.f)
             near(value, 0);
         for (const auto value : e.output_offset)
             near(value, 0);
-        near(e.boundary_groups[0].maximum, 1e4);
-        near(e.boundary_groups[1].maximum, 9);
+        near(e.surfaces[0].maximum, 1e4);
+        near(e.surfaces[1].maximum, 9);
         near(e.reference_temperature, 295);
-        for (const auto& facet : e.interfaces)
-            near(facet.resistance, 0.25);
-        near(e.interfaces[3].facet.area(), 0.5);
+        for (double resistance : e.R)
+            near(resistance, 0.25);
+        near(e.facets[3].area(), 0.5);
 
         // Reconstruct the three x-cell rows of the basis from the two end
         // surfaces and the Green-Gauss observation at x=1.2.
@@ -118,39 +115,34 @@ namespace {
         matrix(before.L, after.L);
         matrix(before.Vb, after.Vb);
         check(before.f == after.f && before.output_offset == after.output_offset
-                && before.uniform_temperature_mode == after.uniform_temperature_mode
+                && before.R == after.R && before.extent == after.extent
                 && before.reference_temperature == after.reference_temperature,
             "XML vector or reference changed");
-        check(before.interfaces.size() == after.interfaces.size()
-                && before.boundary_groups.size() == after.boundary_groups.size()
-                && before.outline.size() == after.outline.size() && before.sources.size() == after.sources.size()
-                && before.outputs.size() == after.outputs.size(),
+        check(before.facets.size() == after.facets.size() && before.surfaces.size() == after.surfaces.size()
+                && before.sources.size() == after.sources.size() && before.outputs.size() == after.outputs.size(),
             "XML record counts changed");
         const auto same_facet = [](const Facet& a, const Facet& b) {
             return a.axis == b.axis && a.normal == b.normal && a.coordinate == b.coordinate && a.bounds == b.bounds;
         };
-        for (std::size_t i = 0; i < before.interfaces.size(); ++i) {
-            const auto& a = before.interfaces[i];
-            const auto& b = after.interfaces[i];
-            check(same_facet(a.facet, b.facet) && a.resistance == b.resistance && a.boundary_group == b.boundary_group
-                    && a.default_coefficient == b.default_coefficient && a.default_ambient == b.default_ambient,
-                "XML interface changed");
-        }
-        for (std::size_t i = 0; i < before.boundary_groups.size(); ++i) {
-            const auto& a = before.boundary_groups[i];
-            const auto& b = after.boundary_groups[i];
-            check(a.name == b.name && a.minimum == b.minimum && a.maximum == b.maximum, "XML group changed");
-        }
-        for (std::size_t i = 0; i < before.outline.size(); ++i) {
-            const auto& a = before.outline[i];
-            const auto& b = after.outline[i];
-            check(a.name == b.name && std::ranges::equal(a.facets, b.facets, same_facet), "XML outline changed");
+        check(std::ranges::equal(before.facets, after.facets, same_facet), "XML facets changed");
+        for (std::size_t i = 0; i < before.surfaces.size(); ++i) {
+            const auto& a = before.surfaces[i];
+            const auto& b = after.surfaces[i];
+            check(a.name == b.name && a.minimum == b.minimum && a.maximum == b.maximum
+                    && a.begin == b.begin && a.end == b.end,
+                "XML surface changed");
         }
         for (std::size_t i = 0; i < before.sources.size(); ++i)
             check(before.sources[i].name == after.sources[i].name, "XML source changed");
         for (std::size_t i = 0; i < before.outputs.size(); ++i)
             check(before.outputs[i].name == after.outputs[i].name && before.outputs[i].point == after.outputs[i].point,
                 "XML output changed");
+    }
+
+    Convection convection(double h, double ambient)
+    {
+        using expression::CompiledExpression;
+        return {CompiledExpression::make_constant(h), CompiledExpression::make_constant(ambient)};
     }
 
     void extract_fixture(const std::filesystem::path& path, std::string_view variant)
@@ -184,18 +176,15 @@ namespace {
         check(result.statistics.output_error <= tolerance, "sampled output error exceeds extraction tolerance");
         if (variant == "partial") {
             const auto& e = result.asset;
-            check(e.interfaces[0].boundary_group == 0 && e.interfaces[1].boundary_group == 0
-                    && e.interfaces[2].boundary_group == 1,
+            check(e.surfaces[0].begin == 0 && e.surfaces[0].end == 2 && e.surfaces[1].begin == 2,
                 "wrong facet partition for the partial HTC group");
-            near(e.interfaces[0].facet.area() + e.interfaces[1].facet.area(), 0.75);
-            near(e.interfaces[0].resistance, 0.25);
-            near(e.interfaces[1].resistance, 25);
+            near(e.facets[0].area() + e.facets[1].area(), 0.75);
+            near(e.R[0], 0.25);
+            near(e.R[1], 25);
 
             const auto fom = std::make_shared<const Fom>(compiler::compile_fom(definition, mesh));
             const auto rom = std::make_shared<const Erom>(e);
-            using expression::CompiledExpression;
-            const BoundaryOverrides boundary {
-                Convection {CompiledExpression::make_constant(70), CompiledExpression::make_constant(310)}};
+            const BoundaryOverrides boundary {convection(70, 310), convection(4, 302)};
             const auto full = compiler::compile_project({{{{}, fom, {}, boundary}}, {}});
             const auto reduced = compiler::compile_project({{{{}, rom, {}, boundary}}, {}});
             const auto full_solution = solver::solve(full), reduced_solution = solver::solve(reduced);
@@ -246,7 +235,8 @@ namespace {
         sink.thermal_boundaries = {{{{Axis::X, 1, {0, 1, 0, 1}}}, DirichletBoundary {"288"}}};
         auto body = std::make_shared<const Fom>(compiler::compile_fom(sink, {{0, 1}, {0, 1}, {0, 1}}));
         ComponentInstance external {{3, 0, 0}, body, {}, {}};
-        ComponentInstance package {{}, e, {[](double) { return 5.; }, [](double) { return 8.; }}, {}};
+        ComponentInstance package {{}, e, {[](double) { return 5.; }, [](double) { return 8.; }},
+            {convection(3, 299), convection(4, 302)}};
         const auto mixed = mhs::compiler::compile_project({{package, external}, {}});
         const auto full = mhs::compiler::compile_project({{{{}, fom, {}, {}}, external}, {}});
         check(mixed.dof_count() == 4 && full.dof_count() == 7 && mixed.contacts().size() == 2,
@@ -279,9 +269,8 @@ namespace {
         const auto& asset = result.asset;
         check(asset.sources.size() == 1 && asset.outputs.size() == 4, "explicit zero source was not preserved");
         near(asset.output_offset[0], 10);
-        near(asset.interfaces.at(0).default_coefficient, 6.45);
-        near(asset.interfaces.at(0).default_ambient, 300.5);
-        near(asset.interfaces.at(0).facet.coordinate, 2);
+        check(asset.extent == Vec3 {2, 1, 1}, "AABB was not normalized");
+        near(asset.facets.at(0).coordinate, 2);
         check(asset.outputs[0].point == Vec3 {0, 0.5, 0.5}, "observation was not translated");
         check(std::ranges::any_of(asset.f, [](double v) { return v != 0; }), "fixed load was lost");
         write_erom(path, asset);
@@ -300,7 +289,7 @@ namespace {
         for (double power : {0.0, 3.0}) {
             frozen.sources[0].density = power == 0 ? "0" : "1.5";
             auto fom = std::make_shared<const Fom>(compiler::compile_fom(frozen, grid));
-            ComponentInstance package {{2, 1, 0}, rom, {}, {}};
+            ComponentInstance package {{2, 1, 0}, rom, {}, {convection(6.45, 300.5)}};
             if (power != 0)
                 package.powers = {[power](double) { return power; }};
             const auto full = compiler::compile_project({{{{}, fom, {}, {}}}, {}});
@@ -340,7 +329,8 @@ namespace {
         check(passive->sources.empty() && passive->outputs.empty() && passive->B.cols() == 0 && passive->L.rows() == 0,
             "expected empty source and output channels");
         check(
-            solver::solve(compiler::compile_project({{{{}, passive, {}, {}}}, {}})).converged, "passive solve failed");
+            solver::solve(compiler::compile_project({{{{}, passive, {}, {convection(3, 299), convection(4, 302)}}}, {}}))
+                .converged, "passive solve failed");
         check_frozen(path);
         for (auto variant : {"trace", "empty"}) {
             bool rejected = false;
@@ -354,7 +344,7 @@ namespace {
         }
         {
             std::ofstream invalid(path);
-            invalid << "<Erom version=\"0\"/>";
+            invalid << "<Erom version=\"1\"/>";
         }
         bool rejected = false;
         try {
@@ -392,7 +382,8 @@ int main(int argc, char** argv)
             const auto e = mhs::io::read_erom(argv[2]);
             check(e->sources.empty() && e->outputs.empty() && e->B.cols() == 0 && e->L.rows() == 0,
                 "expected empty source and output channels");
-            const auto project = mhs::compiler::compile_project({{{{}, e, {}, {}}}, {}});
+            BoundaryOverrides boundaries(e->surfaces.size(), convection(1, 300));
+            const auto project = mhs::compiler::compile_project({{{{}, e, {}, std::move(boundaries)}}, {}});
             check(solver::solve(project).converged, "source-free EROM did not converge");
             return 0;
         }

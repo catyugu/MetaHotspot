@@ -100,49 +100,39 @@ namespace mhs::app::erom {
         tinyxml2::XMLDocument doc;
         doc.InsertEndChild(doc.NewDeclaration("xml version=\"1.0\" encoding=\"UTF-8\""));
         auto& root = append(doc, "Erom");
-        root.SetAttribute("version", "1");
+        root.SetAttribute("version", "2");
         append(root, "ReferenceTemperature").SetText(decimal(e.reference_temperature).c_str());
+        auto& geometry = append(root, "Geometry");
+        auto& aabb = append(geometry, "AABB");
+        scalar(aabb, "maxX", e.extent[0]);
+        scalar(aabb, "maxY", e.extent[1]);
+        scalar(aabb, "maxZ", e.extent[2]);
+        auto& surfaces = append(geometry, "Surfaces");
+        for (const auto& surface : e.surfaces) {
+            auto& element = append(surfaces, "Surface");
+            element.SetAttribute("name", surface.name.c_str());
+            scalar(element, "htcMin", surface.minimum);
+            scalar(element, "htcMax", surface.maximum);
+            for (model::FacetId id = surface.begin; id < surface.end; ++id)
+                facet(append(element, "Facet"), e.facets[id]);
+        }
         auto& operators = append(root, "Operators");
         matrix(operators, "K", e.K);
         matrix(operators, "C", e.C);
         matrix(operators, "B", e.B);
         matrix(operators, "L", e.L);
         matrix(operators, "Vb", e.Vb);
+        vector(operators, "R", e.R);
         vector(operators, "FixedLoad", e.f);
         vector(operators, "OutputOffset", e.output_offset);
-        vector(root, "UniformTemperatureMode", e.uniform_temperature_mode);
-        auto& groups = append(root, "BoundaryGroups");
-        for (std::size_t i = 0; i < e.boundary_groups.size(); ++i) {
-            const auto& surface = e.boundary_groups[i];
-            auto& element = append(groups, "BoundaryGroup");
-            count(element, "id", i);
-            element.SetAttribute("name", surface.name.c_str());
-            scalar(element, "htcMin", surface.minimum);
-            scalar(element, "htcMax", surface.maximum);
-        }
-        auto& interfaces = append(root, "Interfaces");
-        for (const auto& face : e.interfaces) {
-            auto& element = append(interfaces, "Interface");
-            count(element, "boundary", face.boundary_group);
-            scalar(element, "resistance", face.resistance);
-            scalar(element, "defaultHtc", face.default_coefficient);
-            scalar(element, "ambientTemperature", face.default_ambient);
-            facet(element, face.facet);
-        }
-        auto& outline = append(root, "Outline");
-        for (const auto& group : e.outline) {
-            auto& element = append(outline, "Group");
-            element.SetAttribute("name", group.name.c_str());
-            for (const auto& geometry : group.facets)
-                facet(append(element, "Facet"), geometry);
-        }
-        auto& sources = append(root, "Sources");
+        auto& channels = append(root, "Channels");
+        auto& sources = append(channels, "Sources");
         for (std::size_t i = 0; i < e.sources.size(); ++i) {
             auto& element = append(sources, "Source");
             count(element, "id", i);
             element.SetAttribute("name", e.sources[i].name.c_str());
         }
-        auto& outputs = append(root, "Outputs");
+        auto& outputs = append(channels, "Outputs");
         for (std::size_t i = 0; i < e.outputs.size(); ++i) {
             const auto& output = e.outputs[i];
             auto& element = append(outputs, "Output");

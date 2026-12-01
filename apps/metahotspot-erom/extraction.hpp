@@ -15,16 +15,12 @@ namespace mhs::app::erom {
         Vector capacity, fixed_diagonal, fixed_load;
         core::Vector<double> output_offset;
         Matrix B;
-        struct HtcGroup {
-            model::EromBoundaryGroup boundary_group;
-            Eigen::Index begin, end;
-        };
         double reference_temperature;
-        model::Vec3 origin;
-        core::Vector<HtcGroup> training;
-        core::Vector<model::EromInterface> interfaces;
-        core::Vector<model::CellId> boundary_cells; // one per interface row
-        core::Vector<model::EromOutline> outline;
+        model::Vec3 origin, extent;
+        core::Vector<model::EromSurface> training;
+        core::Vector<model::Facet> facets;
+        core::Vector<double> R, default_htc, default_ambient;
+        core::Vector<model::CellId> boundary_cells; // one per facet row
         core::Vector<model::EromSource> sources;
         core::Vector<model::EromOutput> outputs;
 

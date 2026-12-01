@@ -69,10 +69,7 @@ namespace mhs::solver {
             const auto components = project.components();
             for (std::size_t i = 0; i < components.size(); ++i)
                 if (const auto* asset = std::get_if<std::shared_ptr<const model::Erom>>(&components[i].asset)) {
-                    const auto& e = **asset;
-                    const double delta = study.initial_temperature - e.reference_temperature;
-                    std::ranges::transform(e.uniform_temperature_mode, state.begin() + project.dof_offset(i),
-                        [delta](double weight) { return delta * weight; });
+                    state[project.dof_offset(i)] = study.initial_temperature - (*asset)->reference_temperature;
                 }
                 else
                     std::fill_n(state.begin() + project.dof_offset(i), project.dof_size(i), study.initial_temperature);

@@ -10,18 +10,15 @@
 namespace mhs::app::erom {
     void Prepared::set_conductances(Eigen::Ref<Vector> values, const Vector& h) const
     {
-        for (Eigen::Index id = 0; id < values.size(); ++id) {
-            const auto& face = interfaces[id];
-            values[id] = solver::convection_conductance(face.facet.area(), h[face.boundary_group], face.resistance);
-        }
+        for (Eigen::Index group = 0; group < h.size(); ++group)
+            for (auto id = training[group].begin; id < training[group].end; ++id)
+                values[id] = solver::convection_conductance(facets[id].area(), h[group], R[id]);
     }
 
     void Prepared::set_default_conductances(Eigen::Ref<Vector> values) const
     {
-        for (Eigen::Index id = 0; id < values.size(); ++id) {
-            const auto& face = interfaces[id];
-            values[id] = solver::convection_conductance(face.facet.area(), face.default_coefficient, face.resistance);
-        }
+        for (Eigen::Index id = 0; id < values.size(); ++id)
+            values[id] = solver::convection_conductance(facets[id].area(), default_htc[id], R[id]);
     }
 
     void Prepared::add_boundary(Eigen::Ref<Vector> cells, Eigen::Ref<const Vector> facets) const
@@ -159,7 +156,7 @@ namespace mhs::app::erom {
                     const auto& group = project.training[i];
                     for (auto id = group.begin; id < group.end; ++id) {
                         const double delta
-                            = defaults ? project.interfaces[id].default_ambient - project.reference_temperature : 1;
+                            = defaults ? project.default_ambient[id] - project.reference_temperature : 1;
                         const double power = closure[id] * delta;
                         rhs[project.boundary_cells[id]] += power;
                         load.noalias() += power * boundary.row(id).transpose();
@@ -222,8 +219,8 @@ namespace mhs::app::erom {
         const auto ng = static_cast<Eigen::Index>(project.training.size());
         Vector lower(ng), upper(ng);
         for (Eigen::Index i = 0; i < ng; ++i) {
-            lower[i] = project.training[i].boundary_group.minimum;
-            upper[i] = project.training[i].boundary_group.maximum;
+            lower[i] = project.training[i].minimum;
+            upper[i] = project.training[i].maximum;
         }
         const Matrix basis = build_basis(project, lower, upper, regions, tolerance, statistics);
         Matrix C = basis.transpose() * (project.capacity.asDiagonal() * basis);
@@ -233,19 +230,13 @@ namespace mhs::app::erom {
         K.diagonal() = K.diagonal().cwiseMax(0.0);
         const Matrix B = basis.transpose() * project.B, L = project.L * basis;
         const Vector fixed_load = basis.transpose() * project.fixed_load;
-        const Vector rhs = basis.transpose() * project.capacity;
-        const Vector uniform = solve_positive(C, rhs);
         const Matrix boundary = basis(project.boundary_cells, Eigen::placeholders::all);
         statistics.output_error
             = validate_outputs(project, boundary, K, B, L, fixed_load, lower, upper, tolerance, regions);
-        core::Vector<model::EromBoundaryGroup> surfaces;
-        surfaces.reserve(project.training.size());
-        for (auto& group : project.training)
-            surfaces.push_back(std::move(group.boundary_group));
-        model::Erom asset {native(K), native(C), native(B), native(L), native(boundary),
-            {fixed_load.begin(), fixed_load.end()}, std::move(project.output_offset), std::move(project.interfaces),
-            std::move(surfaces), std::move(project.outline), std::move(project.sources), std::move(project.outputs),
-            project.reference_temperature, {uniform.begin(), uniform.end()}};
+        model::Erom asset {project.extent, native(K), native(C), native(B), native(L), native(boundary),
+            {fixed_load.begin(), fixed_load.end()}, std::move(project.output_offset), std::move(project.facets),
+            std::move(project.R), std::move(project.training), std::move(project.sources), std::move(project.outputs),
+            project.reference_temperature};
         // Normalize only after physical sampling and projection are complete.
         const auto& origin = project.origin;
         auto translate = [&](model::Facet& facet) {
@@ -256,11 +247,8 @@ namespace mhs::app::erom {
             facet.bounds[2] -= origin[v];
             facet.bounds[3] -= origin[v];
         };
-        for (auto& face : asset.interfaces)
-            translate(face.facet);
-        for (auto& group : asset.outline)
-            for (auto& facet : group.facets)
-                translate(facet);
+        for (auto& facet : asset.facets)
+            translate(facet);
         for (auto& output : asset.outputs)
             if (output.point)
                 for (std::size_t axis = 0; axis < 3; ++axis)

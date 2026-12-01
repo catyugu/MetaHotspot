@@ -31,24 +31,24 @@ namespace mhs::app::erom {
                 throw std::runtime_error("response SVD did not converge");
             const auto& values = svd.singularValues();
             Eigen::Index keep = 0;
-            while (keep < values.size() && values[keep] >= tolerance * values[0])
+            while (keep < std::min(n - 1, values.size()) && values[keep] >= tolerance * values[0])
                 ++keep;
             Matrix left = Matrix::Zero(n, keep);
             left.topRows(r) = svd.matrixU().leftCols(keep);
             basis = qr.householderQ() * left;
         }
-        Vector constant = Vector::Constant(n, 1 / std::sqrt(static_cast<double>(n)));
-        for (int pass = 0; pass < 2; ++pass)
-            constant -= basis * (basis.transpose() * constant);
-        const double norm = constant.norm();
-        if (norm > std::numeric_limits<double>::epsilon() * n) {
-            const auto col = basis.cols();
-            basis.conservativeResize(Eigen::NoChange, col + 1);
-            basis.col(col) = constant / norm;
-        }
-        if (!basis.allFinite() || basis.cols() == 0
-            || (basis.transpose() * basis - Matrix::Identity(basis.cols(), basis.cols())).cwiseAbs().maxCoeff() > 1e-8)
+        // Centered responses span the orthogonal complement of the uniform mode.
+        // Keep that mode first and scale every column equally after orthogonality checks.
+        const double scale = std::sqrt(static_cast<double>(n));
+        Matrix result(n, basis.cols() + 1);
+        result.col(0).setConstant(1 / scale);
+        result.rightCols(basis.cols()) = basis;
+        if (!result.allFinite()
+            || (result.transpose() * result - Matrix::Identity(result.cols(), result.cols())).cwiseAbs().maxCoeff()
+                > 1e-8)
             throw std::runtime_error("invalid reduced basis orthogonality");
-        return basis;
+        result *= scale;
+        result.col(0).setOnes();
+        return result;
     }
 } // namespace mhs::app::erom
