@@ -149,9 +149,8 @@ namespace mhs::io {
         const auto* root = doc.RootElement();
         require(
             root && std::string_view(root->Name()) == "Erom" && !root->NextSiblingElement(), "invalid root element");
-        require(attribute(*root, "version") == "2", "unsupported version");
+        require(attribute(*root, "version") == "3", "unsupported version");
         auto e = std::make_shared<Erom>();
-        e->reference_temperature = number<double>(contents(child(*root, "ReferenceTemperature")));
         const auto& operators = child(*root, "Operators");
         e->K = matrix(child(operators, "K"));
         e->C = matrix(child(operators, "C"));

@@ -71,6 +71,12 @@ namespace mhs::app::erom {
                 return 0;
             const auto n = project.K.rows(), ng = lower.size();
             Vector closure(static_cast<Eigen::Index>(project.boundary_cells.size())), rhs(n);
+            // Keep the existing temperature-rise acceptance metric even though the asset uses absolute temperatures.
+            const Vector fixed_rise = project.fixed_load - project.initial_temperature * project.fixed_diagonal;
+            const Vector reduced_fixed_rise = fixed_load - project.initial_temperature * stiffness.col(0);
+            const Vector output_offset = Eigen::Map<const Vector>(project.output_offset.data(), L.rows())
+                + project.initial_temperature * (L.col(0).array() - 1).matrix();
+            const bool has_fixed_load = !fixed_rise.isZero(0.0);
             double worst = 0;
             auto check = [&](const Vector& h, bool defaults = false) {
                 if (defaults)
@@ -94,8 +100,6 @@ namespace mhs::app::erom {
                         throw std::runtime_error("nonfinite validation temperature");
                     worst = std::max(worst, error.maxCoeff());
                 };
-                const bool has_fixed_load = !project.fixed_load.isZero(0.0);
-                const Eigen::Map<const Vector> output_offset(project.output_offset.data(), L.rows());
                 if (!defaults && L.rows() < B.cols() + ng + has_fixed_load) {
                     // The full and Galerkin operators are symmetric. One adjoint
                     // solve per output gives the same responses for every input.
@@ -107,8 +111,8 @@ namespace mhs::app::erom {
                             compare(project.B.transpose() * exact, B.transpose() * approximate);
                         if (has_fixed_load) {
                             Vector a(1), b(1);
-                            a[0] = project.fixed_load.dot(exact) + output_offset[j];
-                            b[0] = fixed_load.dot(approximate) + output_offset[j];
+                            a[0] = fixed_rise.dot(exact) + output_offset[j];
+                            b[0] = reduced_fixed_rise.dot(approximate) + output_offset[j];
                             compare(a, b);
                         }
                         const Vector reduced_trace = boundary * approximate;
@@ -135,13 +139,13 @@ namespace mhs::app::erom {
                 };
                 Vector load(B.rows());
                 if (defaults) {
-                    rhs = project.fixed_load;
-                    load = fixed_load;
+                    rhs = fixed_rise;
+                    load = reduced_fixed_rise;
                 }
                 else {
                     if (has_fixed_load) {
-                        rhs = project.fixed_load;
-                        compare_load(fixed_load, true);
+                        rhs = fixed_rise;
+                        compare_load(reduced_fixed_rise, true);
                     }
                     for (Eigen::Index i = 0; i < B.cols(); ++i) {
                         rhs = project.B.col(i);
@@ -155,7 +159,7 @@ namespace mhs::app::erom {
                     }
                     const auto& group = project.training[i];
                     for (auto id = group.begin; id < group.end; ++id) {
-                        const double delta = defaults ? project.default_ambient[id] - project.reference_temperature : 1;
+                        const double delta = defaults ? project.default_ambient[id] - project.initial_temperature : 1;
                         const double power = closure[id] * delta;
                         rhs[project.boundary_cells[id]] += power;
                         load.noalias() += power * boundary.row(id).transpose();
@@ -221,7 +225,7 @@ namespace mhs::app::erom {
             lower[i] = project.training[i].minimum;
             upper[i] = project.training[i].maximum;
         }
-        const Matrix basis = build_basis(project, lower, upper, regions, tolerance, statistics);
+        const Matrix basis = build_basis(project, lower, upper, tolerance, statistics);
         Matrix C = basis.transpose() * (project.capacity.asDiagonal() * basis);
         Matrix K = basis.transpose() * (project.K * basis);
         C = ((C + C.transpose()) * 0.5).eval();
@@ -237,8 +241,7 @@ namespace mhs::app::erom {
             = validate_outputs(project, boundary, K, B, L, fixed_load, lower, upper, tolerance, regions);
         model::Erom asset {project.extent, native(K), native(C), native(B), native(L), native(boundary),
             {fixed_load.begin(), fixed_load.end()}, std::move(project.output_offset), std::move(project.facets),
-            std::move(project.R), std::move(project.training), std::move(project.sources), std::move(project.outputs),
-            project.reference_temperature};
+            std::move(project.R), std::move(project.training), std::move(project.sources), std::move(project.outputs)};
         // Normalize only after physical sampling and projection are complete.
         const auto& origin = project.origin;
         auto translate = [&](model::Facet& facet) {

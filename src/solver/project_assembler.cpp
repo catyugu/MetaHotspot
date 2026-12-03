@@ -95,9 +95,6 @@ namespace mhs::solver {
             add_block(operators_.K, right, right, g);
             add_block(operators_.K, left, right, -g);
             add_block(operators_.K, right, left, -g);
-            const auto load = g * (right.reference - left.reference);
-            add_load(operators_.f, left, load);
-            add_load(operators_.f, right, -load);
         }
     }
 
@@ -202,14 +199,14 @@ namespace mhs::solver {
                     continue;
                 const auto& surface = e.surfaces[group];
                 for (FacetId id = surface.begin; id < surface.end; ++id) {
-                    const Side side {offset, e.Vb.row(id), e.reference_temperature};
+                    const Side side {offset, e.Vb.row(id)};
                     const double temperature = side.temperature(state);
                     const auto [g, load] = boundary_terms(e.facets[id], project_.face_patches(i, id),
                         [&](const Facet& patch) { return evaluate_boundary(*law, patch, temperature, time, e.R[id]); });
                     if (g != 0)
                         add_block(operators_.K, side, side, g);
-                    if (const double rhs = load - g * side.reference; rhs != 0)
-                        add_load(operators_.f, side, rhs);
+                    if (load != 0)
+                        add_load(operators_.f, side, load);
                 }
             }
         }

@@ -47,7 +47,6 @@ namespace mhs::model {
             shifted.diagonal().array() += 1e-10 * scale;
             require(shifted.llt().info() == Eigen::Success, "K must be positive semidefinite");
         }
-        require(std::isfinite(e.reference_temperature), "invalid reference temperature");
         require(finite(e.extent) && std::ranges::all_of(e.extent, [](double x) { return x > 0; }),
             "invalid local AABB extent");
         for (std::size_t i = 0; i < nf; ++i)

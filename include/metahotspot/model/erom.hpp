@@ -32,7 +32,6 @@ namespace mhs::model {
         core::Vector<EromSurface> surfaces; // indexed by instance boundary group
         core::Vector<EromSource> sources;
         core::Vector<EromOutput> outputs;
-        double reference_temperature = 300;
     };
 
     void validate_erom(const Erom& erom);

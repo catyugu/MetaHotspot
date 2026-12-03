@@ -28,7 +28,7 @@ const auto* trace = solution.find_output(1, 0);
 Build a FOM with `mhs::compiler::compile_fom` and share the result as
 `std::shared_ptr<const Fom>`. `Project::dof_offset` and `dof_size` identify a
 component's block in each state snapshot. FOM blocks store absolute cell
-temperatures. EROM blocks store modal states. `output_position` translates
+temperatures. EROM blocks store absolute-temperature modal states. `output_position` translates
 point observations into world coordinates.
 
 The compiler locates opposing coplanar facets and couples their overlap by TPFA.
@@ -45,9 +45,8 @@ in file order. Untrained EROM surfaces have no contact geometry and cannot be
 coupled. Fluid advection and hydraulic boundary terms operate within the
 individual FOM.
 
-An EROM starts at zero modal state when the study uses its reference
-temperature. For a different uniform initial temperature, the solver sets
-the first modal coordinate to the temperature difference and all others to
+For a uniform initial temperature, the solver sets the first EROM modal
+coordinate to the study's initial temperature in kelvin and all others to
 zero. The caller may also supply an explicit project initial state. FOM and EROM instances share the
 same output timeline. `Solution::output_traces`
 contains `OutputTrace` values keyed by component and output ID. Set the C++ option
@@ -130,7 +129,7 @@ recovery kernel require no extraction-specific mode.
 
 Unselected convection, prescribed-temperature, prescribed-flux and default
 boundary conditions are assembled using the frozen FOM discretization.
-Their conductance is included in the projected K and their temperature-rise
+Their conductance is included in the projected K and their absolute-temperature
 load in the projected fixed load f. Each thermally disconnected region needs
 at least one positive fixed or trained conductance. Neumann flux alone does
 not anchor a region. At least one explicit trained group is still required.
@@ -138,8 +137,8 @@ not anchor a region. At least one explicit trained group is still required.
 Each explicit source with active cells uses a unit total-power spatial input:
 the weight of each cell is its volume divided by the sum of active volumes
 with that source ID. The source's volume-weighted mean temperature is also
-retained. Zero-power declarations are not removed. All omitted instance
-power schedules default to zero.
+retained. Zero-power declarations are not removed. Models without explicit
+sources are valid. All omitted instance power schedules default to zero.
 
 All requested point probes use the frozen FOM Green–Gauss and boundary trace
 reconstruction. Their affine output offsets retain fixed boundary effects.
@@ -148,11 +147,11 @@ boundary trace are rejected with their names. After extraction, facet and
 probe coordinates are translated by the active model's AABB minimum; the
 AABB extent is retained, but no rotation, scaling or original origin is stored.
 
-Extraction uses the Extended-FANTASTIC response-space algorithm. Physical
-heat-source columns and a nonzero frozen fixed load drive training. A passive
-region uses its physical ambient-temperature inputs on selected HTC surfaces
-or its fixed conductance input if it has no trained surface. The actual
-frozen default load also supplies response snapshots when nonzero. Global capacity-scaled spectral
+Extraction uses the Extended-FANTASTIC response-space algorithm. Training
+inputs are the physical heat-source columns and the capacity vector C * 1,
+which represents the response to unit uniform initial temperature. The latter
+is always included and is not exported as a power channel. Fixed loads and
+ambient-temperature inputs are not trained separately. Global capacity-scaled spectral
 estimates use a preconditioned low-end Rayleigh–Ritz iteration and restarted,
 reorthogonalized high-end Krylov iteration. Both require a checked eigenpair
 residual. Elliptic matching points are positive real shifts, evaluated with
@@ -188,7 +187,7 @@ temperature difference divided by the larger of one kelvin and the magnitude
 of the FOM temperature rise. Accuracy after embedding depends on the attached
 geometry and loads.
 
-## Native EROM XML v2
+## Native EROM XML v3
 
 The standalone `mhs::io` component reads EROM assets via `io/erom.hpp`.
 The model component contains only the in-memory asset and its validation.
@@ -196,7 +195,7 @@ The extraction application owns native XML writing. tinyxml2 is linked
 privately by the IO and application targets; the public headers use no XML
 parser types. The installed CMake package resolves the static link dependency.
 
-The root is `<Erom version="2">`, encoded as UTF-8. All geometry and thermal
+The root is `<Erom version="3">`, encoded as UTF-8. All geometry and thermal
 quantities use SI units. Numeric arrays are whitespace-separated decimal
 values, row-major for matrices, written at double max_digits10 precision
 independently of locale. Matrix attributes are `rows` and `cols`; vector
@@ -204,7 +203,6 @@ attributes are `size`. Zero-column and zero-row matrices are valid.
 
 | Required element | Contents |
 | --- | --- |
-| ReferenceTemperature | Reference temperature in K |
 | Geometry/AABB | maxX, maxY, maxZ in component coordinates; minimum is (0,0,0) |
 | Geometry/Surfaces | Surface records (name, htcMin, htcMax), each containing Facet records |
 | Operators | K[n,n], C[n,n], B[n,ns], L[no,n], Vb[nb,n], R[nb], FixedLoad[n], OutputOffset[no] |
@@ -219,18 +217,20 @@ contiguous, nonempty facet ranges. Source and output IDs are contiguous and
 follow matrix column/row order. The first basis column is exactly one in
 every full-order cell; Vb's first column is one. Unspecified instance surface
 laws are adiabatic. No default HTC or ambient temperature is serialized.
-The original PTA convection fields may still be used privately during training
-and validation. Instance overrides need not lie within the training interval.
+The original PTA convection fields may still be used privately during
+validation. Instance overrides need not lie within the training interval.
 The AABB describes a bounding box, not exact solid occupancy.
 
 The reduced state satisfies `C dq/dt + (K + K_external)q = BP + f + f_external`.
-Interface cell-side temperature is `T_ref + Vb q`; output temperature is
-`T_ref + L q + OutputOffset`. Fixed contributions remain in K and f regardless
+Interface cell-side temperature is `Vb q`; output temperature is
+`L q + OutputOffset`. The extraction initial temperature is not serialized. Fixed contributions remain in K and f regardless
 of how the package is placed. The reader checks version, fields, counts,
 finite data, dimensions, positive-definite C, positive-semidefinite K, facet
-geometry and references. Legacy binary and XML v1 assets are unsupported and
+geometry and references. Legacy binary and XML v1/v2 assets are unsupported and
 must be re-extracted. The sampled validation tolerance is not a rigorous guarantee of
-all transient trajectories or arbitrary embedded boundary conditions.
+all transient trajectories or arbitrary embedded boundary conditions. In
+particular, independent boundary inputs can excite modes absent from both
+power and uniform-initial-temperature responses.
 
 FloTHERM exports use a separate format. See
 [`bci_rom_testcase1`](../playground/bci_rom_testcase1/) and the archived

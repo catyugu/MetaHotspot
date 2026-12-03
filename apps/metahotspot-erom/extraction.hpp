@@ -15,7 +15,7 @@ namespace mhs::app::erom {
         Vector capacity, fixed_diagonal, fixed_load;
         core::Vector<double> output_offset;
         Matrix B;
-        double reference_temperature;
+        double initial_temperature;
         model::Vec3 origin, extent;
         core::Vector<model::EromSurface> training;
         core::Vector<model::Facet> facets;
@@ -34,6 +34,6 @@ namespace mhs::app::erom {
     // Application-local numerical kernels; no extraction implementation enters the SDK.
     Sparse add_diagonal(const Sparse& matrix, const Vector& diagonal);
     Vector solve_positive(const Matrix& matrix, const Vector& rhs);
-    Matrix build_basis(const Prepared& project, const Vector& lower, const Vector& upper,
-        const core::Vector<int>& regions, double tolerance, Statistics& statistics);
+    Matrix build_basis(
+        const Prepared& project, const Vector& lower, const Vector& upper, double tolerance, Statistics& statistics);
 } // namespace mhs::app::erom
