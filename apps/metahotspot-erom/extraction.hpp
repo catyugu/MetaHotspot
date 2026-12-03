@@ -35,5 +35,5 @@ namespace mhs::app::erom {
     Sparse add_diagonal(const Sparse& matrix, const Vector& diagonal);
     Vector solve_positive(const Matrix& matrix, const Vector& rhs);
     Matrix build_basis(const Prepared& project, const Vector& lower, const Vector& upper,
-        const core::Vector<int>& regions, double tolerance, Statistics& statistics);
+        double tolerance, Statistics& statistics);
 } // namespace mhs::app::erom

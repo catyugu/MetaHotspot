@@ -221,7 +221,7 @@ namespace mhs::app::erom {
             lower[i] = project.training[i].minimum;
             upper[i] = project.training[i].maximum;
         }
-        const Matrix basis = build_basis(project, lower, upper, regions, tolerance, statistics);
+        const Matrix basis = build_basis(project, lower, upper, tolerance, statistics);
         Matrix C = basis.transpose() * (project.capacity.asDiagonal() * basis);
         Matrix K = basis.transpose() * (project.K * basis);
         C = ((C + C.transpose()) * 0.5).eval();
