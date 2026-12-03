@@ -348,12 +348,11 @@ namespace {
                 const auto row = passive->Vb.row(id);
                 const auto* state = b.snapshot_states.data() + i * reduced.dof_count();
                 const auto& facet = passive->facets[id];
-                const auto match = std::ranges::find_if(fom->mesh.exterior_facets,
-                    [&](const auto& face) {
-                        const auto& f = face.geometry;
-                        return f.axis == facet.axis && f.normal == facet.normal && f.coordinate == facet.coordinate
-                            && f.bounds == facet.bounds;
-                    });
+                const auto match = std::ranges::find_if(fom->mesh.exterior_facets, [&](const auto& face) {
+                    const auto& f = face.geometry;
+                    return f.axis == facet.axis && f.normal == facet.normal && f.coordinate == facet.coordinate
+                        && f.bounds == facet.bounds;
+                });
                 check(match != fom->mesh.exterior_facets.end(), "passive facet mismatch");
                 near(std::inner_product(row.begin(), row.end(), state, 0.0),
                     a.snapshot_states[i * full.dof_count() + match->owner], 1e-4);

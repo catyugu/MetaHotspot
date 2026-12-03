@@ -274,16 +274,14 @@ namespace mhs::app::erom {
                     [&](const auto& value) -> BoundaryCondition {
                         using T = std::decay_t<decltype(value)>;
                         if constexpr (std::is_same_v<T, Dirichlet>)
-                            return Dirichlet {
-                                constant(field_value(value.temperature, ctx))};
+                            return Dirichlet {constant(field_value(value.temperature, ctx))};
                         else if constexpr (std::is_same_v<T, Neumann>)
                             return Neumann {constant(field_value(value.heat_flux, ctx))};
                         else {
                             const double h = field_value(value.coefficient, ctx);
                             if (h < 0)
                                 throw std::invalid_argument("negative frozen HTC");
-                            return Convection {constant(h),
-                                constant(field_value(value.ambient_temperature, ctx))};
+                            return Convection {constant(h), constant(field_value(value.ambient_temperature, ctx))};
                         }
                     },
                     condition);

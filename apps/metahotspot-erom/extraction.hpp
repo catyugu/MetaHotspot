@@ -34,6 +34,6 @@ namespace mhs::app::erom {
     // Application-local numerical kernels; no extraction implementation enters the SDK.
     Sparse add_diagonal(const Sparse& matrix, const Vector& diagonal);
     Vector solve_positive(const Matrix& matrix, const Vector& rhs);
-    Matrix build_basis(const Prepared& project, const Vector& lower, const Vector& upper,
-        double tolerance, Statistics& statistics);
+    Matrix build_basis(
+        const Prepared& project, const Vector& lower, const Vector& upper, double tolerance, Statistics& statistics);
 } // namespace mhs::app::erom

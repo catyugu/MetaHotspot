@@ -229,8 +229,7 @@ TEST(Project, EromContactUsesModalOuterProductsAndInstanceSchedules)
 
 TEST(Project, UntrainedContactKeepsTheEnvironment)
 {
-    const auto project
-        = mhs::compiler::compile_project({{instance(cube()), instance(modal(false), {1, 0, 0})}, {}});
+    const auto project = mhs::compiler::compile_project({{instance(cube()), instance(modal(false), {1, 0, 0})}, {}});
     EXPECT_TRUE(project.contacts().empty());
     const auto result = solver::solve(project);
     EXPECT_NEAR(result.state[0], 350, 1e-7);
