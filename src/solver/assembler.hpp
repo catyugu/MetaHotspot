@@ -32,7 +32,7 @@ namespace mhs::solver {
 
     class ProjectAssembler {
     public:
-        explicit ProjectAssembler(const model::Project& project);
+        explicit ProjectAssembler(const model::Project& project, double erom_origin = 0.0);
         const Operators& assemble(std::span<const double> state, double time);
 
     private:
@@ -40,6 +40,7 @@ namespace mhs::solver {
         void assemble_contacts();
 
         const model::Project& project_;
+        double erom_origin_;
         core::Vector<std::optional<ThermalAssembler>> thermal_;
         Operators operators_;
     };

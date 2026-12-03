@@ -49,7 +49,7 @@ FOM 的 `ExteriorFacet` 保存几何、所属单元和热边界组。`boundary_o
 
 `ThermalAssembler` 组装 FOM 内部与剩余外边界，`ProjectAssembler` 合并组件算子并用两侧温度映射装配接触。FOM 外部接触采用法向半单元 `d/k`，内部流固面另用冻结流场的膜阻；跨组件接触不承担水力连通或流固膜模型推断。单 FOM 工程直接返回局部装配结果。全局 CSR 模式用连续缓冲区两遍构建；EROM 使用保存的连续半单元热阻向量 `R`，FOM 保留逐次求值的热阻。
 
-观察量在 `project_output.cpp` 单独计算，不读取装配器上次求值的状态。求解入口将均匀初温填入 FOM 状态，并将 EROM 第一模态坐标设为绝对初温，其余坐标为零。调用者也可给出完整初态。所有 `OutputTrace` 共用 `snapshot_times`，由 `(组件下标, OutputId)` 查询。C++ 的 `SolveOptions::store_snapshot_states=false` 可只保留时间、输出轨迹和最终状态；默认仍保存全状态历史，C/Python 结果契约不变。
+观察量在 `project_output.cpp` 单独计算，不读取装配器上次求值的状态。求解入口将均匀初温填入 FOM 状态，并在 EROM 求解内部以 Study 初温平移第一模态坐标，装配时相应修正载荷。调用者给出的初态及返回的状态、轨迹均使用绝对温度坐标。所有 `OutputTrace` 共用 `snapshot_times`，由 `(组件下标, OutputId)` 查询。C++ 的 `SolveOptions::store_snapshot_states=false` 可只保留时间、输出轨迹和最终状态；默认仍保存全状态历史，C/Python 结果契约不变。
 
 ## 输入与数组约定
 

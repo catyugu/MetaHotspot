@@ -5,7 +5,6 @@
 #include "core/vector_ops.hpp"
 #include "logging/logger.hpp"
 #include <Eigen/QR>
-#include <algorithm>
 #include <deque>
 #include <numeric>
 #include <optional>
@@ -95,28 +94,21 @@ namespace mhs::solver {
         const double omega = cfg.underrelaxation > 0.0 ? cfg.underrelaxation : 1.0;
         const double rel_tol = cfg.relative_tolerance, abs_tol = cfg.absolute_tolerance;
         AndersonMixer mixer;
-        core::Vector<double> G_k(state.size());
+        auto G_k = state;
         core::Vector<double> residual(state.size()), next(state.size());
         for (int iter = 0; iter < cfg.max_iterations; ++iter) {
             auto system = ls_provider(state);
             core::spmv(system.A, state, residual);
-            for (std::size_t i = 0; i < residual.size(); ++i)
-                residual[i] = system.b[i] - residual[i];
-            const double max_residual = core::norm_inf(residual);
+            const double max_residual = core::distance_inf(system.b, residual);
             const double residual_threshold = rel_tol * core::norm_inf(system.b) + abs_tol;
             // Transient history terms can make the initial residual tolerance loose.
             // Perform one linear solve before accepting the iterate.
             if (iter > 0 && max_residual <= residual_threshold)
                 return true;
             solver->compute(system.A);
-            // Solve for the correction so large transient history terms do not
-            // set the linear tolerance for small changes in the state.
-            std::ranges::fill(G_k, 0.0);
-            const auto result = solver->solve(residual, G_k);
+            const auto result = solver->solve(system.b, G_k);
             if (!result.success)
                 return false;
-            for (std::size_t i = 0; i < state.size(); ++i)
-                G_k[i] += state[i];
             auto proposal = mixer.step(state, G_k);
             const bool use_aa = proposal.has_value() && core::all_finite(*proposal);
             if (use_aa)

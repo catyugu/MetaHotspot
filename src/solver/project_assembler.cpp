@@ -60,8 +60,8 @@ namespace mhs::solver {
         }
     } // namespace
 
-    ProjectAssembler::ProjectAssembler(const Project& project)
-        : project_(project), thermal_(project.components().size())
+    ProjectAssembler::ProjectAssembler(const Project& project, double erom_origin)
+        : project_(project), erom_origin_(erom_origin), thermal_(project.components().size())
     {
         for (std::size_t i = 0; i < thermal_.size(); ++i)
             if (const auto* fom = std::get_if<std::shared_ptr<const Fom>>(&project_.components()[i].asset))
@@ -88,13 +88,16 @@ namespace mhs::solver {
             return erom.R[side.face_index];
         };
         for (const auto& c : project_.contacts()) {
-            const auto left = contact_side(project_, c.left);
-            const auto right = contact_side(project_, c.right);
+            const auto left = contact_side(project_, c.left, erom_origin_);
+            const auto right = contact_side(project_, c.right, erom_origin_);
             const auto g = c.area / contact_resistance(resistance(c.left), resistance(c.right), c.resistance);
             add_block(operators_.K, left, left, g);
             add_block(operators_.K, right, right, g);
             add_block(operators_.K, left, right, -g);
             add_block(operators_.K, right, left, -g);
+            const double load = g * (right.origin - left.origin);
+            add_load(operators_.f, left, load);
+            add_load(operators_.f, right, -load);
         }
     }
 
@@ -184,7 +187,8 @@ namespace mhs::solver {
 
             const auto& e = *std::get<std::shared_ptr<const Erom>>(component.asset);
             copy_dense(e.K, operators_.K, offset);
-            std::ranges::copy(e.f, operators_.f.begin() + offset);
+            for (std::size_t j = 0; j < e.K.rows(); ++j)
+                operators_.f[offset + j] = e.f[j] - erom_origin_ * e.K(j, 0);
             for (SourceId s = 0; s < e.sources.size(); ++s) {
                 const double power
                     = s < component.powers.size() && component.powers[s] ? component.powers[s](time) : 0.0;
@@ -199,14 +203,14 @@ namespace mhs::solver {
                     continue;
                 const auto& surface = e.surfaces[group];
                 for (FacetId id = surface.begin; id < surface.end; ++id) {
-                    const Side side {offset, e.Vb.row(id)};
+                    const Side side {offset, e.Vb.row(id), erom_origin_};
                     const double temperature = side.temperature(state);
                     const auto [g, load] = boundary_terms(e.facets[id], project_.face_patches(i, id),
                         [&](const Facet& patch) { return evaluate_boundary(*law, patch, temperature, time, e.R[id]); });
                     if (g != 0)
                         add_block(operators_.K, side, side, g);
-                    if (load != 0)
-                        add_load(operators_.f, side, load);
+                    if (const double rhs = load - g * side.origin; rhs != 0)
+                        add_load(operators_.f, side, rhs);
                 }
             }
         }

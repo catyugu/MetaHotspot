@@ -45,9 +45,12 @@ in file order. Untrained EROM surfaces have no contact geometry and cannot be
 coupled. Fluid advection and hydraulic boundary terms operate within the
 individual FOM.
 
-For a uniform initial temperature, the solver sets the first EROM modal
-coordinate to the study's initial temperature in kelvin and all others to
-zero. The caller may also supply an explicit project initial state. FOM and EROM instances share the
+For a uniform initial temperature, the first public EROM modal coordinate
+is the study's initial temperature in kelvin and all others are zero. During
+the solve, the solver shifts that coordinate by the study's initial
+temperature and transforms the loads accordingly; outputs and stored states
+are returned in absolute-temperature coordinates. The caller may also supply
+an explicit project initial state in absolute-temperature coordinates. FOM and EROM instances share the
 same output timeline. `Solution::output_traces`
 contains `OutputTrace` values keyed by component and output ID. Set the C++ option
 `store_snapshot_states=false` to retain these traces and the final state without
