@@ -100,8 +100,7 @@ namespace mhs::app::erom {
         tinyxml2::XMLDocument doc;
         doc.InsertEndChild(doc.NewDeclaration("xml version=\"1.0\" encoding=\"UTF-8\""));
         auto& root = append(doc, "Erom");
-        root.SetAttribute("version", "2");
-        append(root, "ReferenceTemperature").SetText(decimal(e.reference_temperature).c_str());
+        root.SetAttribute("version", "3");
         auto& geometry = append(root, "Geometry");
         auto& aabb = append(geometry, "AABB");
         scalar(aabb, "maxX", e.extent[0]);

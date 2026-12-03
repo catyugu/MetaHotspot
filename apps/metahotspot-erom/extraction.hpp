@@ -15,7 +15,7 @@ namespace mhs::app::erom {
         Vector capacity, fixed_diagonal, fixed_load;
         core::Vector<double> output_offset;
         Matrix B;
-        double reference_temperature;
+        double initial_temperature;
         model::Vec3 origin, extent;
         core::Vector<model::EromSurface> training;
         core::Vector<model::Facet> facets;

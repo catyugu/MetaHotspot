@@ -24,7 +24,7 @@ namespace {
             definition, {{0, 1}, split ? core::Vector<double> {0, 0.5, 1} : core::Vector<double> {0, 1}, {0, 1}}));
     }
 
-    std::shared_ptr<Erom> modal(double reference = 280, bool left_open = true)
+    std::shared_ptr<Erom> modal(bool left_open = true)
     {
         auto e = std::make_shared<Erom>();
         e->extent = {1, 1, 1};
@@ -51,10 +51,9 @@ namespace {
         e->facets.push_back(right);
         e->R.push_back(0.25);
         e->surfaces.push_back({"right", 1, 10, begin, begin + 1});
-        e->reference_temperature = reference;
         e->sources = {{"first"}, {"second"}};
         e->f = {0};
-        e->output_offset = {0, 0};
+        e->output_offset = {0, 140};
         e->outputs = {{"sensor", Vec3 {0.5, 0.25, 0.5}}, {"source mean", std::nullopt}};
         return e;
     }
@@ -134,7 +133,7 @@ TEST(Project, MatchingAndNonmatchingFomContactConserveHeat)
     }
 }
 
-TEST(Project, PartialMixedContactUsesExposedBoundaryAndReferenceOffsets)
+TEST(Project, PartialMixedContactUsesExposedBoundaryAndAbsoluteTemperature)
 {
     const auto erom = modal();
     const auto project = mhs::compiler::compile_project(
@@ -146,29 +145,29 @@ TEST(Project, PartialMixedContactUsesExposedBoundaryAndReferenceOffsets)
     EXPECT_EQ(*erom->outputs[0].point, (Vec3 {0.5, 0.25, 0.5}));
 
     solver::ProjectAssembler assembler(project);
-    const core::Vector<double> state {320, 40};
+    const core::Vector<double> state {320, 320};
     const auto& ops = assembler.assemble(state, 0);
     EXPECT_NEAR(ops.K.coeff(0, 0), 2 + 1 + 0.5, 1e-13);
     EXPECT_NEAR(ops.K.coeff(0, 1), -0.5, 1e-13);
     EXPECT_NEAR(ops.K.coeff(1, 1), 0.5 + 2.0 / 3 + 0.8, 1e-13);
-    EXPECT_NEAR(ops.f[0], 800 + 300 + 140, 1e-12);
-    EXPECT_NEAR(ops.f[1], -140 + 20 + 40, 1e-12);
+    EXPECT_NEAR(ops.f[0], 800 + 300, 1e-12);
+    EXPECT_NEAR(ops.f[1], 310 * 2.0 / 3 + 330 * 0.8, 1e-12);
     EXPECT_NEAR(ops.C.coeff(1, 1), 2, 1e-13);
 
     const auto result = solver::solve(project);
     ASSERT_TRUE(result.converged);
     ASSERT_EQ(result.output_traces.size(), 4u);
     const auto& x = result.state;
-    EXPECT_NEAR(result.output_traces[0].values[0], x[0] + 0.5 * (280 + x[1] - x[0]), 1e-8);
+    EXPECT_NEAR(result.output_traces[0].values[0], x[0] + 0.5 * (x[1] - x[0]), 1e-8);
     EXPECT_DOUBLE_EQ(result.output_traces[1].values[0], 300);
-    EXPECT_NEAR(result.output_traces[2].values[0], 280 + x[1], 1e-12);
-    EXPECT_NEAR(result.output_traces[3].values[0], 280 + 0.5 * x[1], 1e-12);
+    EXPECT_NEAR(result.output_traces[2].values[0], x[1], 1e-12);
+    EXPECT_NEAR(result.output_traces[3].values[0], 140 + 0.5 * x[1], 1e-12);
 }
 
 TEST(Project, EromContactUsesModalOuterProductsAndInstanceSchedules)
 {
-    auto left = modal(280);
-    auto right = modal(310);
+    auto left = modal();
+    auto right = modal();
     // Two contact patches share the same pair of modal blocks.
     auto split = left->facets[1];
     left->facets[1].bounds[1] = split.bounds[0] = 0.5;
@@ -187,6 +186,7 @@ TEST(Project, EromContactUsesModalOuterProductsAndInstanceSchedules)
         e->B(1, 0) = 0.5;
         e->L = core::Matrix<double>(2, 2);
         e->L(0, 0) = e->L(1, 0) = 1;
+        e->output_offset = {0, 0};
         e->f = {0, 0};
         e->Vb = core::Matrix<double>(e->facets.size(), 2);
         for (std::size_t i = 0; i < e->facets.size(); ++i)
@@ -214,23 +214,23 @@ TEST(Project, EromContactUsesModalOuterProductsAndInstanceSchedules)
     EXPECT_NEAR(ops.K.coeff(1, 1), 1 + 8 + 4.0 / 3, 1e-13);
     EXPECT_NEAR(ops.K.coeff(2, 2), 2 + 0.8, 1e-13);
     EXPECT_NEAR(ops.K.coeff(3, 3), 1 + 18 + 0.8, 1e-13);
-    EXPECT_NEAR(ops.f[0], 114, 1e-12);
-    EXPECT_NEAR(ops.f[1], 87, 1e-12);
-    EXPECT_NEAR(ops.f[2], -44, 1e-12);
-    EXPECT_NEAR(ops.f[3], 196, 1e-12);
+    EXPECT_NEAR(ops.f[0], 14 + 310 * 4.0 / 3, 1e-12);
+    EXPECT_NEAR(ops.f[1], 7 - 310 * 4.0 / 3, 1e-12);
+    EXPECT_NEAR(ops.f[2], 330 * 0.8, 1e-12);
+    EXPECT_NEAR(ops.f[3], 330 * 0.8, 1e-12);
     const auto& next = assembler.assemble(state, 3);
     EXPECT_EQ(next.K.nnz(), 16u);
     EXPECT_DOUBLE_EQ(next.K.coeff(1, 3), 12);
-    EXPECT_NEAR(next.f[0], 121, 1e-12);
-    EXPECT_NEAR(next.f[1], 90.5, 1e-12);
-    EXPECT_NEAR(next.f[2], -44, 1e-12);
-    EXPECT_NEAR(next.f[3], 196, 1e-12);
+    EXPECT_NEAR(next.f[0], 21 + 310 * 4.0 / 3, 1e-12);
+    EXPECT_NEAR(next.f[1], 10.5 - 310 * 4.0 / 3, 1e-12);
+    EXPECT_NEAR(next.f[2], 330 * 0.8, 1e-12);
+    EXPECT_NEAR(next.f[3], 330 * 0.8, 1e-12);
 }
 
 TEST(Project, UntrainedContactKeepsTheEnvironment)
 {
     const auto project
-        = mhs::compiler::compile_project({{instance(cube()), instance(modal(280, false), {1, 0, 0})}, {}});
+        = mhs::compiler::compile_project({{instance(cube()), instance(modal(false), {1, 0, 0})}, {}});
     EXPECT_TRUE(project.contacts().empty());
     const auto result = solver::solve(project);
     EXPECT_NEAR(result.state[0], 350, 1e-7);

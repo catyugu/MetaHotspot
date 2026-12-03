@@ -70,7 +70,6 @@ namespace {
             near(value, 0);
         near(e.surfaces[0].maximum, 1e4);
         near(e.surfaces[1].maximum, 9);
-        near(e.reference_temperature, 295);
         for (double resistance : e.R)
             near(resistance, 0.25);
         near(e.facets[3].area(), 0.5);
@@ -114,8 +113,8 @@ namespace {
         matrix(before.L, after.L);
         matrix(before.Vb, after.Vb);
         check(before.f == after.f && before.output_offset == after.output_offset && before.R == after.R
-                && before.extent == after.extent && before.reference_temperature == after.reference_temperature,
-            "XML vector or reference changed");
+                && before.extent == after.extent,
+            "XML vector changed");
         check(before.facets.size() == after.facets.size() && before.surfaces.size() == after.surfaces.size()
                 && before.sources.size() == after.sources.size() && before.outputs.size() == after.outputs.size(),
             "XML record counts changed");
@@ -266,7 +265,7 @@ namespace {
         const auto result = extract(definition, grid, {{0, {1, 20}}}, 1e-6);
         const auto& asset = result.asset;
         check(asset.sources.size() == 1 && asset.outputs.size() == 4, "explicit zero source was not preserved");
-        near(asset.output_offset[0], 10);
+        near(asset.output_offset[0], 305);
         check(asset.extent == Vec3 {2, 1, 1}, "AABB was not normalized");
         near(asset.facets.at(0).coordinate, 2);
         check(asset.outputs[0].point == Vec3 {0, 0.5, 0.5}, "observation was not translated");
@@ -343,7 +342,7 @@ namespace {
         }
         {
             std::ofstream invalid(path);
-            invalid << "<Erom version=\"1\"/>";
+            invalid << "<Erom version=\"2\"/>";
         }
         bool rejected = false;
         try {

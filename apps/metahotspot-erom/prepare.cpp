@@ -58,7 +58,7 @@ namespace mhs::app::erom {
 
         void freeze_probe_conductivity(Fom& model)
         {
-            // sample_point is evaluated on unit temperature-rise states. Give
+            // sample_point is evaluated on unit absolute-temperature states. Give
             // its existing Green-Gauss stencil constant conductivities sampled
             // at the reference state, without touching the recovery kernel.
             auto freeze = [&](CellId cell) {
@@ -87,8 +87,8 @@ namespace mhs::app::erom {
         }
 
         struct FrozenTrace {
-            solver::BoundaryEvaluation evaluation; // at zero temperature rise
-            double slope; // derivative with respect to the cell temperature rise
+            solver::BoundaryEvaluation evaluation; // at zero absolute temperature
+            double slope; // derivative with respect to the cell temperature
         };
 
         double project_probe(const Fom& model, const HtcRanges& ranges, OutputId id, core::Vector<double>& state,
@@ -214,7 +214,7 @@ namespace mhs::app::erom {
         result.K = Eigen::Map<const Sparse>(n, n, static_cast<Eigen::Index>(operators.K.nnz()),
             operators.K.row_ptr().data(), operators.K.col_idx().data(), operators.K.values().data());
         result.capacity = Eigen::Map<const Vector>(operators.C.values().data(), n);
-        result.reference_temperature = model.reference_temperature;
+        result.initial_temperature = model.reference_temperature;
         result.origin = bounds.min;
         for (std::size_t axis = 0; axis < 3; ++axis)
             result.extent[axis] = bounds.max[axis] - bounds.min[axis];
@@ -247,7 +247,7 @@ namespace mhs::app::erom {
                 const auto& face = mesh.exterior_facets[id];
                 const auto& facet = face.geometry;
                 const auto center = facet.center();
-                const expression::FieldContext ctx {center[0], center[1], center[2], result.reference_temperature, 0};
+                const expression::FieldContext ctx {center[0], center[1], center[2], model.reference_temperature, 0};
                 const double resistance = assembler.resistance(id);
                 if (!std::isfinite(resistance) || resistance <= 0)
                     throw std::invalid_argument("invalid frozen boundary resistance");
@@ -269,14 +269,13 @@ namespace mhs::app::erom {
                 }
                 using expression::CompiledExpression;
                 auto constant = [](double value) { return CompiledExpression::make_constant(value); };
-                // Freeze each field at the original facet center. Work directly
-                // in temperature-rise coordinates to avoid subtracting absolute loads.
+                // Freeze each field at the original facet center.
                 const auto law = std::visit(
                     [&](const auto& value) -> BoundaryCondition {
                         using T = std::decay_t<decltype(value)>;
                         if constexpr (std::is_same_v<T, Dirichlet>)
                             return Dirichlet {
-                                constant(field_value(value.temperature, ctx) - result.reference_temperature)};
+                                constant(field_value(value.temperature, ctx))};
                         else if constexpr (std::is_same_v<T, Neumann>)
                             return Neumann {constant(field_value(value.heat_flux, ctx))};
                         else {
@@ -284,7 +283,7 @@ namespace mhs::app::erom {
                             if (h < 0)
                                 throw std::invalid_argument("negative frozen HTC");
                             return Convection {constant(h),
-                                constant(field_value(value.ambient_temperature, ctx) - result.reference_temperature)};
+                                constant(field_value(value.ambient_temperature, ctx))};
                         }
                     },
                     condition);
