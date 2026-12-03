@@ -194,37 +194,13 @@ namespace mhs::solver {
     {
         auto state = initial_values(project, study, initial_state);
         auto traces = project_outputs(project);
-        // Assets and public states use absolute temperatures. Only the internal
-        // EROM solve shifts the uniform mode by the study's initial temperature.
-        core::Vector<std::size_t> erom_offsets;
-        for (std::size_t i = 0; i < project.components().size(); ++i)
-            if (std::holds_alternative<std::shared_ptr<const model::Erom>>(project.components()[i].asset))
-                erom_offsets.push_back(project.dof_offset(i));
-        for (const auto offset : erom_offsets)
-            state[offset] -= study.initial_temperature;
-        ProjectAssembler assembler(project, study.initial_temperature);
+        ProjectAssembler assembler(project);
         auto assemble = [&](std::span<const double> current, double time) -> const Operators& {
             return assembler.assemble(current, time);
         };
-        core::Vector<double> absolute_state;
-        auto observe = [&](double time, std::span<const double> accepted) {
-            if (traces.empty())
-                return;
-            if (erom_offsets.empty()) {
-                sample_outputs(project, traces, accepted, time);
-                return;
-            }
-            absolute_state.assign(accepted.begin(), accepted.end());
-            for (const auto offset : erom_offsets)
-                absolute_state[offset] += study.initial_temperature;
-            sample_outputs(project, traces, absolute_state, time);
-        };
+        auto observe
+            = [&](double time, std::span<const double> accepted) { sample_outputs(project, traces, accepted, time); };
         auto solution = solve_system(study, assemble, std::move(state), options, observe);
-        for (const auto offset : erom_offsets) {
-            solution.state[offset] += study.initial_temperature;
-            for (std::size_t i = offset; i < solution.snapshot_states.size(); i += project.dof_count())
-                solution.snapshot_states[i] += study.initial_temperature;
-        }
         solution.output_traces = std::move(traces);
         return solution;
     }
