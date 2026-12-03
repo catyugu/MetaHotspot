@@ -334,13 +334,18 @@ namespace {
             volume.source = core::invalid_id;
         const auto fom = std::make_shared<const Fom>(compiler::compile_fom(definition, mesh));
         const auto full = compiler::compile_project({{{{}, fom, {}, cooling}}, {}});
-        check(solver::solve(reduced).converged, "passive solve failed");
+        check(solver::solve(
+                  compiler::compile_project({{{{}, passive, {}, {convection(3, 299), convection(4, 302)}}}, {}}))
+                  .converged,
+            "passive solve failed");
         solver::SolveOptions opts;
         opts.time_tolerance = 1e-8;
         opts.max_time_step = 0.02;
         opts.linear_tolerance = 1e-11;
         opts.nonlinear_relative_tolerance = 1e-10;
-        const solver::Study study {solver::StudyType::Transient, 330, 4, 0.5};
+        // The startup step floor scales with the study duration. Keep the
+        // tight error tolerance and a nonzero initial cooling response.
+        const solver::Study study {solver::StudyType::Transient, 330, 1, 0.125};
         const auto a = solver::solve(full, study, {}, opts), b = solver::solve(reduced, study, {}, opts);
         check(a.converged && b.converged && a.snapshot_times == b.snapshot_times, "passive transient solve failed");
         for (std::size_t i = 0; i < a.snapshot_times.size(); ++i)
