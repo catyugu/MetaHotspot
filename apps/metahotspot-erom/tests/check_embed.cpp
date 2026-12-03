@@ -8,6 +8,7 @@
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <numeric>
 #include <source_location>
 #include <stdexcept>
 #include <string_view>
@@ -325,10 +326,38 @@ namespace {
         const auto passive = mhs::io::read_erom(path);
         check(passive->sources.empty() && passive->outputs.empty() && passive->B.cols() == 0 && passive->L.rows() == 0,
             "expected empty source and output channels");
-        check(solver::solve(
-                  compiler::compile_project({{{{}, passive, {}, {convection(3, 299), convection(4, 302)}}}, {}}))
-                  .converged,
-            "passive solve failed");
+        const BoundaryOverrides cooling {convection(3, 300), convection(4, 300)};
+        const auto reduced = compiler::compile_project({{{{}, passive, {}, cooling}}, {}});
+        auto definition = fixture();
+        definition.sources.clear();
+        for (auto& volume : definition.volumes)
+            volume.source = core::invalid_id;
+        const auto fom = std::make_shared<const Fom>(compiler::compile_fom(definition, mesh));
+        const auto full = compiler::compile_project({{{{}, fom, {}, cooling}}, {}});
+        check(solver::solve(reduced).converged, "passive solve failed");
+        solver::SolveOptions opts;
+        opts.time_tolerance = 1e-8;
+        opts.max_time_step = 0.02;
+        opts.linear_tolerance = 1e-11;
+        opts.nonlinear_relative_tolerance = 1e-10;
+        const solver::Study study {solver::StudyType::Transient, 330, 4, 0.5};
+        const auto a = solver::solve(full, study, {}, opts), b = solver::solve(reduced, study, {}, opts);
+        check(a.converged && b.converged && a.snapshot_times == b.snapshot_times, "passive transient solve failed");
+        for (std::size_t i = 0; i < a.snapshot_times.size(); ++i)
+            for (FacetId id = 0; id < passive->facets.size(); ++id) {
+                const auto row = passive->Vb.row(id);
+                const auto* state = b.snapshot_states.data() + i * reduced.dof_count();
+                const auto& facet = passive->facets[id];
+                const auto match = std::ranges::find_if(fom->mesh.exterior_facets,
+                    [&](const auto& face) {
+                        const auto& f = face.geometry;
+                        return f.axis == facet.axis && f.normal == facet.normal && f.coordinate == facet.coordinate
+                            && f.bounds == facet.bounds;
+                    });
+                check(match != fom->mesh.exterior_facets.end(), "passive facet mismatch");
+                near(std::inner_product(row.begin(), row.end(), state, 0.0),
+                    a.snapshot_states[i * full.dof_count() + match->owner], 1e-4);
+            }
         check_frozen(path);
         for (auto variant : {"trace", "empty"}) {
             bool rejected = false;

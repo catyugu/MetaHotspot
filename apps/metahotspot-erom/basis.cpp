@@ -73,11 +73,10 @@ namespace mhs::app::erom {
                 boundary.col(r) = vector(project.boundary_cells);
             }
         };
-
     } // namespace
 
-    Matrix build_basis(const Prepared& project, const Vector& lower, const Vector& upper,
-        double tolerance, Statistics& statistics)
+    Matrix build_basis(
+        const Prepared& project, const Vector& lower, const Vector& upper, double tolerance, Statistics& statistics)
     {
         constexpr std::size_t max_responses = 512;
         const auto& K = project.K;
@@ -107,7 +106,7 @@ namespace mhs::app::erom {
             const Vector shifted_capacity = shift * capacity;
             for (std::size_t port = 0; port < spaces.size(); ++port) {
                 // Unit uniform initial temperature supplies C * 1 in the Laplace domain.
-                Vector g = port < powered ? Vector(project.B.col(static_cast<Eigen::Index>(port))) : capacity;
+                const Vector g = port < powered ? Vector(project.B.col(static_cast<Eigen::Index>(port))) : capacity;
                 const double norm = g.norm();
                 auto& space = spaces[port];
                 int accepted = 0;

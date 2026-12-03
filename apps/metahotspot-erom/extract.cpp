@@ -71,6 +71,12 @@ namespace mhs::app::erom {
                 return 0;
             const auto n = project.K.rows(), ng = lower.size();
             Vector closure(static_cast<Eigen::Index>(project.boundary_cells.size())), rhs(n);
+            // Keep the existing temperature-rise acceptance metric even though the asset uses absolute temperatures.
+            const Vector fixed_rise = project.fixed_load - project.initial_temperature * project.fixed_diagonal;
+            const Vector reduced_fixed_rise = fixed_load - project.initial_temperature * stiffness.col(0);
+            const Vector output_offset = Eigen::Map<const Vector>(project.output_offset.data(), L.rows())
+                + project.initial_temperature * (L.col(0).array() - 1).matrix();
+            const bool has_fixed_load = !fixed_rise.isZero(0.0);
             double worst = 0;
             auto check = [&](const Vector& h, bool defaults = false) {
                 if (defaults)
@@ -94,11 +100,6 @@ namespace mhs::app::erom {
                         throw std::runtime_error("nonfinite validation temperature");
                     worst = std::max(worst, error.maxCoeff());
                 };
-                const Vector fixed_rise = project.fixed_load - project.initial_temperature * project.fixed_diagonal;
-                const Vector reduced_fixed_rise = fixed_load - project.initial_temperature * stiffness.col(0);
-                const Vector output_offset = Eigen::Map<const Vector>(project.output_offset.data(), L.rows())
-                    + project.initial_temperature * (L.col(0).array() - 1).matrix();
-                const bool has_fixed_load = !fixed_rise.isZero(0.0);
                 if (!defaults && L.rows() < B.cols() + ng + has_fixed_load) {
                     // The full and Galerkin operators are symmetric. One adjoint
                     // solve per output gives the same responses for every input.
