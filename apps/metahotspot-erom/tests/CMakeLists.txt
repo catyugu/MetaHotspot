@@ -1,6 +1,6 @@
 include(GoogleTest)
 file(GLOB erom_test_sources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
 add_executable(metahotspot_erom_tests ${erom_test_sources})
-target_link_libraries(metahotspot_erom_tests PRIVATE mhs::erom_extraction mhs::compiler mhs::solver mhs::io mhs_options GTest::gtest_main)
+target_link_libraries(metahotspot_erom_tests PRIVATE mhs_erom_extraction mhs::compiler mhs::solver mhs::io mhs_options GTest::gtest_main)
 mhs_stage_runtime(metahotspot_erom_tests)
 gtest_discover_tests(metahotspot_erom_tests TEST_PREFIX "mhs.erom." DISCOVERY_TIMEOUT 60)

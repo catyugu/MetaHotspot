@@ -1,6 +1,6 @@
 #pragma once
 
-#include "extraction.hpp"
+#include "reduction.hpp"
 #include <memory>
 
 namespace mhs::app::erom {

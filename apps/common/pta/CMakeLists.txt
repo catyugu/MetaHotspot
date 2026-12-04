@@ -1,4 +1,4 @@
-add_library(mhs_pta_io STATIC
+add_library(mhs_pta_io OBJECT
     definition.cpp
     io.cpp
 )

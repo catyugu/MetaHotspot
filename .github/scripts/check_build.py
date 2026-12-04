@@ -81,7 +81,7 @@ def main():
     run("cmake", "--build", build, "--config", args.config, "--parallel", "4")
     run("ctest", "--test-dir", build, "-C", args.config, "--output-on-failure")
     if args.config == "Release":
-        executable = build / "apps/metahotspot/metahotspot"
+        executable = build / "apps/metahotspot/bin/metahotspot"
         if sys.platform == "win32":
             executable = executable.with_suffix(".exe")
         os.environ["MHS_EXECUTABLE"] = str(executable)

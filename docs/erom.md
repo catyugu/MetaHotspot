@@ -103,20 +103,7 @@ legacy VolumetricHeatSource behavior. The CLI returns 0 on success, nonzero
 on failure; diagnostics go to stderr and successful extraction prints order,
 measured output error and elapsed time. Output replacement is atomic.
 
-## Native C++ extraction
-
-Link against `mhs::erom_extraction` to supply a `FomDefinition`, `MeshSpec`,
-HTC ranges and tolerance directly. A selected group's ID is its index in
-`thermal_boundaries` (the implicit default group cannot be selected).
-All `FomDefinition::sources` referenced by active cells are explicit channels.
-
-```cpp
-#include "erom/extraction.hpp"
-
-using namespace mhs::app::erom;
-auto result = extract(definition, mesh, {{0, {5, 200}}, {1, {500, 500}}}, 1e-3);
-write_erom("package.xml", result.asset);
-```
+## Extraction method
 
 Extraction supports nonempty solid-only models and diagonal anisotropic
 conductivity. Material properties are sampled at their cell centers and

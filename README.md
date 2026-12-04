@@ -36,6 +36,7 @@ ctest --test-dir build -C Release --output-on-failure
 | --- | --- | --- |
 | `MHS_BUILD_TESTS` | 顶层 ON，子项目 OFF | 构建现有单元测试 |
 | `MHS_BUILD_APPS` | 顶层 ON，子项目 OFF | 构建 `metahotspot` 命令行应用 |
+| `MHS_BUILD_EROM` | 同 `MHS_BUILD_APPS` | 独立构建 `metahotspot-erom` 提取应用 |
 | `MHS_BUILD_C_API` | ON | 构建 `mhs_c_api` 动态库，供 C/Python 调用 |
 | `MHS_INSTALL` | 顶层 ON，子项目 OFF | 安装及导出 CMake 包 |
 | `MHS_WERROR` | 顶层 ON，子项目 OFF | 本项目编译警告视为错误 |
@@ -43,8 +44,18 @@ ctest --test-dir build -C Release --output-on-failure
 | `MHS_LOG_COMPILED_LEVEL` | `DEBUG` | 编译时保留的最低级别（TRACE/DEBUG/INFO/WARN/ERROR/CRITICAL/OFF） |
 | `MHS_USE_MKL` | OFF | 启用可选的 MKL/Pardiso 支持 |
 
-`mhs_metahotspot` 为 INTERFACE 目标，其余 C++ 组件为静态库，C API 为动态库。只构建 C++ 库时可关闭测试、应用和 C API。
+`mhs_metahotspot` 为 INTERFACE 目标，内核 C++ 组件为静态库，C API 为动态库。应用内部复用 OBJECT 目标，不生成独立静态库。只构建 C++ 库时可关闭测试、应用、EROM 提取和 C API。
 `CPM_SOURCE_CACHE` 可指定共享缓存以复用下载；未指定时沿用仓库的 `.cache/cpm`。
+
+## 应用分发
+
+Windows 默认 Release 构建（MKL 关闭）完成后，可将以下目录分别直接复制给前端开发者：
+
+- `build/apps/metahotspot/bin/`：仿真应用及所需 DLL。
+- `build/apps/metahotspot-erom/bin/`：EROM 提取应用及所需 DLL。
+
+多配置生成器的产物位于对应的 `bin/Release/`。目标机器需安装兼容的 Visual C++ Redistributable；
+启用 MKL 的构建仍需满足 MKL 运行环境要求。切换工具链或依赖配置后从干净的 Release 构建目录分发，避免混入旧 DLL。
 
 ## 安装与打包
 
@@ -110,7 +121,7 @@ solution = compiled.solve(opts=SolveOptions(
 - 通用设计模式：面向数据设计。尽可能使用 POD 和纯函数。无多层继承。
 - 多线程：尽可能使用无锁数据结构。利用 tbb 进行多线程。
 - 单元测试：`tests/*.cpp` 由 CMake 自动收集，统一链接到单个 `mhs_tests` 可执行文件，用例由 CTest 发现并运行；新增测试文件无需修改 `tests/CMakeLists.txt`。
-- 案例回归：`python run_cases.py` 运行 `simple_steady_cases`、`nonlinear_steady_cases` 和 `simple_transient_cases` 三组案例，通过 `scripts/compare_lib.py` 与 `cases/` 中的参考输出比较。该脚本使用默认单配置构建目录 `build/apps/metahotspot/` 中的 CLI。
+- 案例回归：`python run_cases.py` 运行 `simple_steady_cases`、`nonlinear_steady_cases` 和 `simple_transient_cases` 三组案例，通过 `scripts/compare_lib.py` 与 `cases/` 中的参考输出比较。该脚本使用默认单配置构建目录 `build/apps/metahotspot/bin/` 中的 CLI。
 - 要求完整工作流：从 XML 到 XML（写出结果）。但允许将结果导出为 VTU/VTK 等格式以进行验证。
 - 日志：`mhs_logging` 封装 spdlog，SDK 默认 `WARN`，CLI 默认 `INFO`；`MHS_LOG_LEVEL` 环境变量或 `mhs::logger::set_log_level()` 可覆盖运行时级别。编译期由 `MHS_LOG_COMPILED_LEVEL` 裁剪低级别调用及其参数计算。热循环诊断使用 `DEBUG`。
 - 错误处理：模块通过标准异常报告错误；CLI 的仿真流程捕获 `std::exception`，打印失败原因并返回 1。
@@ -181,6 +192,5 @@ metahotspot --output-vtu /tmp/out.vtu \
 
 ### FOM–EROM 混合工程
 
-C++ SDK 支持通过表面接触连接详细模型与可复用的 EROM。原生 `mhs::erom_extraction` 接受
-`FomDefinition` 和 `MeshSpec`，按各组 HTC 范围和统一容差提取、校验并写出原生 XML。独立应用 `metahotspot-erom --input project.xml --output package.xml` 接收带 `EromExtraction` 配置的 PTA XML。
+C++ SDK 支持通过表面接触连接详细模型与可复用的 EROM。独立应用 `metahotspot-erom --input project.xml --output package.xml` 接收带 `EromExtraction` 配置的 PTA XML，按各组 HTC 范围和统一容差提取、校验并写出原生 XML。
 使用方式和文件布局见[混合工程与 EROM 提取文档](docs/erom.md)。

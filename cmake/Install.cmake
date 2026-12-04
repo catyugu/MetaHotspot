@@ -8,9 +8,6 @@ set(_mhs_targets mhs_metahotspot mhs_core mhs_model mhs_expression mhs_linear
 if(MHS_BUILD_C_API)
     list(APPEND _mhs_targets mhs_c_api)
 endif()
-if(MHS_BUILD_EROM)
-    list(APPEND _mhs_targets mhs_erom_extraction)
-endif()
 
 install(TARGETS ${_mhs_targets} EXPORT MetaHotspotTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
