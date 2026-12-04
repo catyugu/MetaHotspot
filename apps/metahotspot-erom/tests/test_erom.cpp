@@ -1,6 +1,6 @@
 #include "compiler/fom_compiler.hpp"
 #include "compiler/project_compiler.hpp"
-#include "erom/extraction.hpp"
+#include "extraction.hpp"
 #include "io/erom.hpp"
 #include "solver/solver.hpp"
 

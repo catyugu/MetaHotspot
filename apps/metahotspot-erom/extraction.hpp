@@ -1,39 +1,34 @@
 #pragma once
 
-#include "erom/extraction.hpp"
-#include "model/fom.hpp"
-#include <Eigen/Core>
-#include <Eigen/SparseCore>
+#include "model/erom.hpp"
+#include "model/fom_definition.hpp"
+#include <filesystem>
+#include <map>
 
 namespace mhs::app::erom {
-    using Matrix = Eigen::MatrixXd;
-    using Vector = Eigen::VectorXd;
-    using Sparse = Eigen::SparseMatrix<double, Eigen::RowMajor>;
+    struct HtcRange {
+        double minimum, maximum;
+    };
+    using HtcRanges = std::map<model::BoundaryGroupId, HtcRange>;
 
-    struct Prepared {
-        Sparse K, L;
-        Vector capacity, fixed_diagonal, fixed_load;
-        core::Vector<double> output_offset;
-        Matrix B;
-        double initial_temperature;
-        model::Vec3 origin, extent;
-        core::Vector<model::EromSurface> training;
-        core::Vector<model::Facet> facets;
-        core::Vector<double> R, default_htc, default_ambient;
-        core::Vector<model::CellId> boundary_cells; // one per facet row
-        core::Vector<model::EromSource> sources;
-        core::Vector<model::EromOutput> outputs;
-
-        void set_conductances(Eigen::Ref<Vector> values, const Vector& h) const;
-        void set_default_conductances(Eigen::Ref<Vector> values) const;
-        void add_boundary(Eigen::Ref<Vector> cell_values, Eigen::Ref<const Vector> facet_values) const;
+    struct Statistics {
+        int shifts = 0;
+        int response_solves = 0;
+        int response_amg_setups = 0;
+        std::size_t cg_iterations = 0;
+        double lambda_min = 0, lambda_max = 0;
+        double output_error = 0;
     };
 
-    Prepared prepare(const model::FomDefinition& definition, const model::MeshSpec& mesh, const HtcRanges& ranges);
+    struct Extraction {
+        model::Erom asset;
+        Statistics statistics;
+    };
 
-    // Application-local numerical kernels; no extraction implementation enters the SDK.
-    Sparse add_diagonal(const Sparse& matrix, const Vector& diagonal);
-    Vector solve_positive(const Matrix& matrix, const Vector& rhs);
-    Matrix build_basis(
-        const Prepared& project, const Vector& lower, const Vector& upper, double tolerance, Statistics& statistics);
+    // Group IDs are indices into explicit convection thermal_boundaries; the default is fixed.
+    // Trained facets must lie on the faces of the active FOM bounding box.
+    // HTC ranges are positive and in W/(m^2 K). Tolerance is dimensionless and in (0, 1).
+    Extraction extract(const model::FomDefinition& definition, const model::MeshSpec& mesh, const HtcRanges& htc,
+        double tolerance = 1e-3);
+    void write_erom(const std::filesystem::path& path, const model::Erom& asset);
 } // namespace mhs::app::erom

@@ -7,30 +7,23 @@ add_library(mhs_erom_extraction STATIC
     amg_solver.cpp
     writer.cpp
 )
-add_library(mhs::erom_extraction ALIAS mhs_erom_extraction)
-set_target_properties(mhs_erom_extraction PROPERTIES EXPORT_NAME erom_extraction)
 target_link_libraries(mhs_erom_extraction
     PUBLIC mhs_model
     PRIVATE mhs_compiler mhs_solver OpenMP::OpenMP_CXX tinyxml2::tinyxml2
-    $<BUILD_INTERFACE:mhs_options> $<BUILD_INTERFACE:Eigen3::Eigen> $<BUILD_INTERFACE:amgcl::amgcl>)
+    mhs_options Eigen3::Eigen amgcl::amgcl)
 target_include_directories(mhs_erom_extraction
-    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/metahotspot>
-    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/metahotspot>
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
     PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_compile_definitions(mhs_erom_extraction PRIVATE AMGCL_NO_BOOST)
 set_source_files_properties(amg_solver.cpp PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/wd4701>")
 
 add_executable(metahotspot-erom main.cpp input.cpp)
-target_link_libraries(metahotspot-erom PRIVATE mhs::erom_extraction mhs_pta_io mhs::logging tinyxml2::tinyxml2 mhs_options)
+target_link_libraries(metahotspot-erom PRIVATE mhs_erom_extraction mhs_pta_io mhs::logging tinyxml2::tinyxml2 mhs_options)
 mhs_stage_runtime(metahotspot-erom)
 if(APPLE)
     set_property(TARGET metahotspot-erom PROPERTY INSTALL_RPATH "@loader_path/../${CMAKE_INSTALL_LIBDIR}")
 elseif(UNIX)
     set_property(TARGET metahotspot-erom PROPERTY INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
-endif()
-
-if(MHS_INSTALL)
-    install(DIRECTORY include/metahotspot DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 endif()
 
 if(MHS_BUILD_TESTS)

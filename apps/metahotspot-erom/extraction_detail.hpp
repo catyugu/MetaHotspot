@@ -1,0 +1,39 @@
+#pragma once
+
+#include "extraction.hpp"
+#include "model/fom.hpp"
+#include <Eigen/Core>
+#include <Eigen/SparseCore>
+
+namespace mhs::app::erom {
+    using Matrix = Eigen::MatrixXd;
+    using Vector = Eigen::VectorXd;
+    using Sparse = Eigen::SparseMatrix<double, Eigen::RowMajor>;
+
+    struct Prepared {
+        Sparse K, L;
+        Vector capacity, fixed_diagonal, fixed_load;
+        core::Vector<double> output_offset;
+        Matrix B;
+        double initial_temperature;
+        model::Vec3 origin, extent;
+        core::Vector<model::EromSurface> training;
+        core::Vector<model::Facet> facets;
+        core::Vector<double> R, default_htc, default_ambient;
+        core::Vector<model::CellId> boundary_cells; // one per facet row
+        core::Vector<model::EromSource> sources;
+        core::Vector<model::EromOutput> outputs;
+
+        void set_conductances(Eigen::Ref<Vector> values, const Vector& h) const;
+        void set_default_conductances(Eigen::Ref<Vector> values) const;
+        void add_boundary(Eigen::Ref<Vector> cell_values, Eigen::Ref<const Vector> facet_values) const;
+    };
+
+    Prepared prepare(const model::FomDefinition& definition, const model::MeshSpec& mesh, const HtcRanges& ranges);
+
+    // Application-local numerical kernels; no extraction implementation enters the SDK.
+    Sparse add_diagonal(const Sparse& matrix, const Vector& diagonal);
+    Vector solve_positive(const Matrix& matrix, const Vector& rhs);
+    Matrix build_basis(
+        const Prepared& project, const Vector& lower, const Vector& upper, double tolerance, Statistics& statistics);
+} // namespace mhs::app::erom

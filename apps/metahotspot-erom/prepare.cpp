@@ -1,6 +1,6 @@
 #include "compiler/fom_compiler.hpp"
 #include "compiler/model_functions.hpp"
-#include "extraction.hpp"
+#include "extraction_detail.hpp"
 #include "solver/assembler.hpp"
 #include "solver/thermal_physics.hpp"
 #include "solver/thermal_reconstruction.hpp"

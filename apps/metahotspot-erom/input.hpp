@@ -1,6 +1,6 @@
 #pragma once
 
-#include "erom/extraction.hpp"
+#include "extraction.hpp"
 
 namespace mhs::app::erom {
     struct Input {
