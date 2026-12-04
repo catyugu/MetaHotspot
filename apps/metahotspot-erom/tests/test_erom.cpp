@@ -272,8 +272,8 @@ TEST(EromTest, FreezeMaterialAndBoundaryLaws)
 {
     FomDefinition definition;
     definition.reference_temperature = 295;
-    definition.materials = {
-        {"solid", {MaterialKind::Solid, "2+x+0.01*T+t", "3+0.005*T+t", "3+0.005*T+t", "1+0.001*T+t", "4+y+t", {}}}};
+    definition.materials
+        = {{"solid", {MaterialKind::Solid, "2+x+0.01*T+t", "3+0.005*T+t", "3+0.005*T+t", "1+0.001*T+t", "4+y+t", {}}}};
     // A zero-density explicit channel spans both blocks.
     definition.sources = {{"shared heater", "0"}};
     definition.volumes = {{0, 0, {{GeometryOperation::Add, {2, 1, 0}, {3, 2, 1}}}},
@@ -329,8 +329,8 @@ TEST(EromTest, FreezeMaterialAndBoundaryLaws)
             for (std::size_t i = 0; i < a.snapshot_times.size(); ++i) {
                 for (std::size_t j = 0; j < 3; ++j)
                     EXPECT_NEAR(a.output_traces[j].values[i], b.output_traces[j].values[i], 1e-4);
-                EXPECT_NEAR((a.snapshot_states[i * 2] + a.snapshot_states[i * 2 + 1]) / 2, b.output_traces[3].values[i],
-                    1e-4);
+                EXPECT_NEAR(
+                    (a.snapshot_states[i * 2] + a.snapshot_states[i * 2 + 1]) / 2, b.output_traces[3].values[i], 1e-4);
             }
         }
     }
