@@ -19,6 +19,10 @@ set_source_files_properties(amg_solver.cpp PROPERTIES COMPILE_OPTIONS "$<$<CXX_C
 
 add_executable(metahotspot-erom main.cpp input.cpp)
 target_link_libraries(metahotspot-erom PRIVATE mhs_erom_extraction mhs_pta_io mhs::logging tinyxml2::tinyxml2 mhs_options)
+set_target_properties(metahotspot-erom PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin"
+    PDB_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
 mhs_stage_runtime(metahotspot-erom)
 if(APPLE)
     set_property(TARGET metahotspot-erom PROPERTY INSTALL_RPATH "@loader_path/../${CMAKE_INSTALL_LIBDIR}")

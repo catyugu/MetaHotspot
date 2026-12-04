@@ -36,6 +36,8 @@
 
 `linear/solver.hpp` 只公开 Solver、配置、结果与工厂。`compute(CSRMatrixView)` 后允许调用方释放输入；`solve(b, x)` 以 x 为初始猜测并原地写回，直接后端忽略初值。b 和 x 不得重叠。AMGCL 直接读取 CSR；Eigen 用于内部 QR、EROM 算子校验、应用侧提取数值运算和可选 PARDISO，不属于 SDK 公开头或查找依赖。
 
-`apps/metahotspot` 由 `MHS_BUILD_APPS` 控制。内部静态目标 `metahotspot_frontend` 通过 `mhs::metahotspot` 消费主库。`apps/metahotspot/tests` 里的 PTA、采样及 XML 流体案例测试在 PTA 应用和测试同时启用时构建。`tests` 下的 `mhs_tests` 直接构造 SI 通用模型。
+`apps/metahotspot` 由 `MHS_BUILD_APPS` 控制。内部 OBJECT 目标 `metahotspot_frontend` 通过 `mhs::metahotspot` 消费主库。`apps/metahotspot/tests` 里的 PTA、采样及 XML 流体案例测试在 PTA 应用和测试同时启用时构建。`tests` 下的 `mhs_tests` 直接构造 SI 通用模型。
 
-`apps/metahotspot-erom` 由 `MHS_BUILD_EROM` 控制，导出独立的 `mhs::erom_extraction` 静态目标。入口接收 `FomDefinition`、`MeshSpec`、各组 HTC 范围和容差，库内完成模型编译、响应训练、输出校验和原生写出。提取库依赖 compiler 和 solver；`metahotspot-erom` 可执行目标和普通 PTA 应用共享 `apps/common/pta` 中的 `mhs_pta_io` 模块。IO 和应用各自 PRIVATE 链接 `tinyxml2::tinyxml2`；公开头不依赖 tinyxml2，安装后的 CMake 配置解析静态库链接依赖。`ReusableAmg` 和 Eigen 运算留在提取目标内部，每个实频移至多构建一次响应用预条件子。原生 EROM `.xml` 通过 `mhs::io::read_erom` 读取并校验，model、compiler 和 solver 均不依赖 io。
+`apps/metahotspot-erom` 由 `MHS_BUILD_EROM` 控制，内部 OBJECT 目标 `mhs_erom_extraction` 完成模型编译、响应训练、输出校验和原生写出，不进入 SDK。提取实现依赖 compiler 和 solver；`metahotspot-erom` 可执行目标和普通 PTA 应用共享 `apps/common/pta` 中的 `mhs_pta_io` OBJECT 目标。IO 和应用各自 PRIVATE 链接 `tinyxml2::tinyxml2`；公开头不依赖 tinyxml2，安装后的 CMake 配置解析静态库链接依赖。`ReusableAmg` 和 Eigen 运算留在提取目标内部，每个实频移至多构建一次响应用预条件子。原生 EROM `.xml` 通过 `mhs::io::read_erom` 读取并校验，model、compiler 和 solver 均不依赖 io。
+
+两个应用的可执行文件及 Windows 运行时依赖分别输出到各自构建目录的 `bin/`（多配置生成器附加配置名），测试程序与中间产物留在原构建目录。SDK 安装布局独立于应用构建目录。

@@ -2,8 +2,10 @@
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -14,6 +16,8 @@ def run(*args):
 
 def check_sdk(prefix, build, config, generator):
     headers = prefix / "include/metahotspot"
+    if (headers / "erom/extraction.hpp").exists():
+        raise RuntimeError("EROM extraction header leaked into SDK")
     for header in headers.rglob("*.hpp"):
         if "Eigen" in header.read_text(encoding="utf-8"):
             raise RuntimeError(f"Eigen leaked into public header: {header}")
@@ -23,8 +27,11 @@ def check_sdk(prefix, build, config, generator):
             f"Unexpected public linear backend headers: {linear_headers}"
         )
     for package in prefix.rglob("*MetaHotspot*.cmake"):
-        if "Eigen" in package.read_text(encoding="utf-8"):
+        content = package.read_text(encoding="utf-8")
+        if "Eigen" in content:
             raise RuntimeError(f"Eigen leaked into installed package: {package}")
+        if "mhs::erom_extraction" in content:
+            raise RuntimeError(f"EROM extraction target leaked into SDK: {package}")
     consumer = build / "sdk-consumer"
     consumer.mkdir(exist_ok=True)
     (consumer / "CMakeLists.txt").write_text(
@@ -65,6 +72,27 @@ def check_sdk(prefix, build, config, generator):
     run("cmake", "--build", consumer / "build", "--config", config)
 
 
+def check_windows_app_runtime(build):
+    from check_wheel import inspect
+
+    env = os.environ.copy()
+    env["PATH"] = str(Path(env["SYSTEMROOT"]) / "System32")
+    for app in ("metahotspot", "metahotspot-erom"):
+        source = build / "apps" / app / "bin"
+        executable = f"{app}.exe"
+        for entry in source.iterdir():
+            if not entry.is_file() or (
+                entry.name != executable and entry.suffix.lower() != ".dll"
+            ):
+                raise RuntimeError(f"Unexpected application runtime artifact: {entry}")
+        with tempfile.TemporaryDirectory() as temp:
+            copied = shutil.copytree(source, Path(temp) / "bin")
+            inspect(copied, sdk=True)
+            subprocess.run(
+                [str(copied / executable), "--help"], cwd=temp, env=env, check=True
+            )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", default="build")
@@ -81,9 +109,10 @@ def main():
     run("cmake", "--build", build, "--config", args.config, "--parallel", "4")
     run("ctest", "--test-dir", build, "-C", args.config, "--output-on-failure")
     if args.config == "Release":
-        executable = build / "apps/metahotspot/metahotspot"
+        executable = build / "apps/metahotspot/bin/metahotspot"
         if sys.platform == "win32":
             executable = executable.with_suffix(".exe")
+            check_windows_app_runtime(build)
         os.environ["MHS_EXECUTABLE"] = str(executable)
         os.environ["PYTHONIOENCODING"] = "utf-8"
         run(sys.executable, root / "run_cases.py")

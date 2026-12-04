@@ -17,7 +17,14 @@ REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS_DIR = os.path.join(REPO_ROOT, "scripts")
 EXE = os.environ.get(
     "MHS_EXECUTABLE",
-    os.path.join(REPO_ROOT, "build", "apps", "metahotspot", "metahotspot"),
+    os.path.join(
+        REPO_ROOT,
+        "build",
+        "apps",
+        "metahotspot",
+        "bin",
+        "metahotspot.exe" if sys.platform == "win32" else "metahotspot",
+    ),
 )
 
 # (case_dir, results_subdir, kind)
