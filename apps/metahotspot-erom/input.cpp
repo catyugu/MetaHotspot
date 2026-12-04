@@ -69,8 +69,8 @@ namespace mhs::app::erom {
             if (name.empty())
                 throw std::invalid_argument("BoundaryGroup requires Name");
             const auto& boundaries = physical.model.thermal_boundaries;
-            const auto boundary = std::find_if(boundaries.begin(), boundaries.end(),
-                [&](const auto& entry) { return entry.name == name; });
+            const auto boundary = std::find_if(
+                boundaries.begin(), boundaries.end(), [&](const auto& entry) { return entry.name == name; });
             if (boundary == boundaries.end() || !std::holds_alternative<model::ConvectionBoundary>(boundary->condition))
                 throw std::invalid_argument("BoundaryGroup " + name + " does not identify a PTA convection boundary");
             const auto id = static_cast<model::BoundaryGroupId>(boundary - boundaries.begin());
