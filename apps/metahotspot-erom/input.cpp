@@ -1,6 +1,7 @@
 #include "input.hpp"
 #include "pta/xml.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <fstream>
@@ -22,11 +23,11 @@ namespace mhs::app::erom {
             return child;
         }
 
-        template <typename T> T number(std::string_view text, const char* name)
+        double number(std::string_view text, const char* name)
         {
             if (!text.empty() && text.front() == '+')
                 text.remove_prefix(1);
-            T value {};
+            double value {};
             if (text.empty())
                 throw std::invalid_argument(std::string("missing ") + name);
             const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
@@ -54,7 +55,7 @@ namespace mhs::app::erom {
 
         Input result;
         if (const auto* tolerance = unique_child(config, "Tolerance", false))
-            result.tolerance = number<double>(get_text(tolerance), "Tolerance");
+            result.tolerance = number(get_text(tolerance), "Tolerance");
         if (!std::isfinite(result.tolerance) || result.tolerance <= 0 || result.tolerance >= 1)
             throw std::invalid_argument("Tolerance must be in (0, 1)");
 
@@ -63,23 +64,23 @@ namespace mhs::app::erom {
         for (const auto* group = groups.FirstChildElement(); group; group = group->NextSiblingElement()) {
             if (std::string_view(group->Name()) != "BoundaryGroup")
                 throw std::invalid_argument("unexpected element in EromExtraction/BoundaryGroups");
-            const auto* raw_index = group->Attribute("index");
-            if (!raw_index)
-                throw std::invalid_argument("BoundaryGroup requires index");
-            const auto index = number<std::size_t>(raw_index, "BoundaryGroup index");
-            if (index >= physical.boundary_ids.size())
-                throw std::invalid_argument("unknown PTA BoundaryGroup index " + std::to_string(index));
-            const auto id = physical.boundary_ids[index];
-            if (id == core::invalid_id
-                || !std::holds_alternative<model::ConvectionBoundary>(physical.model.thermal_boundaries[id].condition))
-                throw std::invalid_argument("BoundaryGroup " + std::to_string(index) + " is not a convection boundary");
-            const HtcRange range {number<double>(get_text(unique_child(*group, "HtcMin")), "HtcMin"),
-                number<double>(get_text(unique_child(*group, "HtcMax")), "HtcMax")};
+            const auto* raw_name = group->Attribute("Name");
+            const auto name = pta::detail::trim(raw_name ? raw_name : "");
+            if (name.empty())
+                throw std::invalid_argument("BoundaryGroup requires Name");
+            const auto& boundaries = physical.model.thermal_boundaries;
+            const auto boundary = std::find_if(
+                boundaries.begin(), boundaries.end(), [&](const auto& entry) { return entry.name == name; });
+            if (boundary == boundaries.end() || !std::holds_alternative<model::ConvectionBoundary>(boundary->condition))
+                throw std::invalid_argument("BoundaryGroup " + name + " does not identify a PTA convection boundary");
+            const auto id = static_cast<model::BoundaryGroupId>(boundary - boundaries.begin());
+            const HtcRange range {number(get_text(unique_child(*group, "HtcMin")), "HtcMin"),
+                number(get_text(unique_child(*group, "HtcMax")), "HtcMax")};
             if (!std::isfinite(range.minimum) || !std::isfinite(range.maximum) || range.minimum <= 0
                 || range.maximum < range.minimum)
-                throw std::invalid_argument("invalid HTC range for BoundaryGroup " + std::to_string(index));
+                throw std::invalid_argument("invalid HTC range for BoundaryGroup " + name);
             if (!result.ranges.emplace(id, range).second)
-                throw std::invalid_argument("duplicate BoundaryGroup index " + std::to_string(index));
+                throw std::invalid_argument("duplicate BoundaryGroup Name " + name);
         }
         if (result.ranges.empty())
             throw std::invalid_argument("EromExtraction requires at least one BoundaryGroup");
