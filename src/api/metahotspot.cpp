@@ -1,11 +1,13 @@
 /* Implementation of the MetaHotspot C API. */
 #include "metahotspot_c_api.h"
 
-#include "compiler/model_compiler.hpp"
+#include "compiler/fom_compiler.hpp"
+#include "compiler/project_compiler.hpp"
 #include "logging/logger.hpp"
-#include "model/model_definition.hpp"
+#include "model/fom_definition.hpp"
 #include "solver/assembler.hpp"
 #include "solver/solver.hpp"
+#include "solver/thermal_physics.hpp"
 
 #include "core/vector.hpp"
 #include <algorithm>
@@ -67,12 +69,17 @@ mhs::solver::SolveOptions to_solve_options(const mhs_solve_options_t* opts);
 /* ------------------------------------------------------------------ */
 
 struct mhs_model_t {
-    mhs::model::ModelDefinition def;
+    mhs::model::FomDefinition def;
     mhs::model::MeshSpec mesh;
 };
 
 struct mhs_compiled_t {
-    mhs::model::Model model;
+    mhs::model::Project project;
+
+    const mhs::model::Fom& model() const
+    {
+        return *std::get<std::shared_ptr<const mhs::model::Fom>>(project.components().front().asset);
+    }
 };
 
 struct mhs_operators_t {
@@ -293,7 +300,7 @@ MHS_API mhs_status_t mhs_model_add_source(mhs_model_t* m, const char* expression
     CHECK_NULL(out_id);
     MHS_TRY({
         *out_id = static_cast<mhs_index_t>(m->def.sources.size());
-        m->def.sources.push_back(expression);
+        m->def.sources.push_back({{}, expression});
     });
 }
 MHS_API mhs_status_t mhs_model_add_volume(mhs_model_t* m, mhs_index_t material, mhs_index_t source, mhs_index_t* out_id)
@@ -517,7 +524,8 @@ MHS_API mhs_status_t mhs_model_compile(const mhs_model_t* m, mhs_compiled_t** ou
     CHECK_NULL(m);
     MHS_TRY({
         auto c = std::make_unique<mhs_compiled_t>();
-        c->model = mhs::compiler::build_model(m->def, m->mesh);
+        const auto asset = std::make_shared<const mhs::model::Fom>(mhs::compiler::compile_fom(m->def, m->mesh));
+        c->project = mhs::compiler::compile_project({{{{}, asset, {}, {}}}, {}});
         *out = c.release();
     });
 }
@@ -532,11 +540,11 @@ MHS_API mhs_status_t mhs_compiled_get_info(const mhs_compiled_t* c, mhs_compiled
 {
     CHECK_NULL(c);
     CHECK_NULL(out);
-    out->cell_count = c->model.discrete.cells.size();
-    out->facet_count = c->model.discrete.facets.size();
-    out->projection_count = c->model.source_terms.size();
-    out->source_count = c->model.heat_source_table.size();
-    out->reference_temperature = c->model.reference_temperature;
+    out->cell_count = c->model().mesh.cell_count();
+    out->facet_count = c->model().mesh.exterior_facets.size();
+    out->projection_count = c->model().source_terms.size();
+    out->source_count = c->model().heat_source_table.size();
+    out->reference_temperature = c->model().reference_temperature;
 
     mhs_detail_clear_last_error();
     return MHS_OK;
@@ -582,9 +590,9 @@ MHS_API mhs_status_t mhs_compiled_copy_fields(const mhs_compiled_t* c, mhs_compi
 {
     CHECK_NULL(c);
     CHECK_NULL(fields);
-    const auto& model = c->model;
-    const auto& mesh = model.discrete;
-    if (fields->cell_count != mesh.cells.size() || fields->facet_count != mesh.facets.size()
+    const auto& model = c->model();
+    const auto& mesh = model.mesh;
+    if (fields->cell_count != mesh.cell_count() || fields->facet_count != mesh.exterior_facets.size()
         || fields->projection_count != model.source_terms.size()) {
         SET_ERR("compiled fields buffer sizes do not match compiled model");
         return MHS_ERROR;
@@ -593,7 +601,7 @@ MHS_API mhs_status_t mhs_compiled_copy_fields(const mhs_compiled_t* c, mhs_compi
         SET_ERR("NULL cell field buffer");
         return MHS_ERROR;
     }
-    const bool missing_facet_buffer = !fields->facet_minus || !fields->facet_plus || !fields->facet_axis
+    const bool missing_facet_buffer = !fields->facet_owner || !fields->facet_normal || !fields->facet_axis
         || !fields->facet_coordinate || !fields->facet_bounds;
     if (fields->facet_count && missing_facet_buffer) {
         SET_ERR("NULL facet field buffer");
@@ -605,17 +613,19 @@ MHS_API mhs_status_t mhs_compiled_copy_fields(const mhs_compiled_t* c, mhs_compi
         SET_ERR("NULL projection field buffer");
         return MHS_ERROR;
     }
-    for (size_t cidx = 0; cidx < mesh.cells.size(); ++cidx) {
+    for (size_t cidx = 0; cidx < mesh.cell_count(); ++cidx) {
+        const auto cell = mesh.cell(cidx);
         for (size_t a = 0; a < 3; ++a) {
-            fields->cell_min[3 * cidx + a] = mesh.cells[cidx].min[a];
-            fields->cell_max[3 * cidx + a] = mesh.cells[cidx].max[a];
+            fields->cell_min[3 * cidx + a] = cell.min[a];
+            fields->cell_max[3 * cidx + a] = cell.max[a];
         }
         fields->material_id[cidx] = model.cell_material[cidx];
     }
-    for (size_t id = 0; id < mesh.facets.size(); ++id) {
-        const auto& facet = mesh.facets[id];
-        fields->facet_minus[id] = facet.minus;
-        fields->facet_plus[id] = facet.plus;
+    for (size_t id = 0; id < mesh.exterior_facets.size(); ++id) {
+        const auto& face = mesh.exterior_facets[id];
+        const auto& facet = face.geometry;
+        fields->facet_owner[id] = face.owner;
+        fields->facet_normal[id] = facet.normal;
         fields->facet_axis[id] = static_cast<mhs_axis_t>(facet.axis);
         fields->facet_coordinate[id] = facet.coordinate;
         for (size_t a = 0; a < 4; ++a)
@@ -625,9 +635,10 @@ MHS_API mhs_status_t mhs_compiled_copy_fields(const mhs_compiled_t* c, mhs_compi
         const auto& term = model.source_terms[id];
         fields->projection_cell[id] = term.cell;
         fields->projection_source[id] = term.source;
-        fields->projection_volume[id] = term.weight;
-        for (size_t a = 0; a < 3; ++a)
-            fields->projection_center[3 * id + a] = term.point[a];
+        const auto& cell = model.mesh.cell(term.cell);
+        fields->projection_volume[id] = cell.volume();
+        const auto center = cell.center();
+        std::ranges::copy(center, fields->projection_center + 3 * id);
     }
     mhs_detail_clear_last_error();
     return MHS_OK;
@@ -642,14 +653,12 @@ MHS_API mhs_status_t mhs_compiled_eval_source_terms(const mhs_compiled_t* c, con
         CHECK_NULL(powers);
     }
     MHS_TRY({
-        const auto& model = c->model;
-        if (state_count != model.discrete.cells.size() || projection_count != model.source_terms.size())
+        const auto& model = c->model();
+        if (state_count != model.mesh.cell_count() || projection_count != model.source_terms.size())
             throw std::invalid_argument("source projection buffer size mismatch");
         for (size_t i = 0; i < projection_count; ++i) {
             const auto& term = model.source_terms[i];
-            const auto& p = term.point;
-            powers[i]
-                = term.weight * model.heat_source_table[term.source].eval({p[0], p[1], p[2], state[term.cell], time});
+            powers[i] = mhs::solver::source_power(model, term, state[term.cell], time);
         }
     });
 }
@@ -660,10 +669,10 @@ MHS_API mhs_status_t mhs_compiled_eval_materials(const mhs_compiled_t* c, const 
     CHECK_NULL(c);
     CHECK_NULL(temperature);
     CHECK_NULL(values);
-    const auto& model = c->model;
+    const auto& model = c->model();
 
-    const auto& mesh = model.discrete;
-    if (temperature_count != model.discrete.cells.size() || values->count != temperature_count) {
+    const auto& mesh = model.mesh;
+    if (temperature_count != model.mesh.cell_count() || values->count != temperature_count) {
         SET_ERR("material evaluation buffer sizes do not match compiled model");
         return MHS_ERROR;
     }
@@ -673,8 +682,8 @@ MHS_API mhs_status_t mhs_compiled_eval_materials(const mhs_compiled_t* c, const 
         return MHS_ERROR;
     }
     MHS_TRY({
-        for (std::size_t cell = 0; cell < mesh.cells.size(); ++cell) {
-            const auto p = mesh.cells[cell].center();
+        for (std::size_t cell = 0; cell < mesh.cell_count(); ++cell) {
+            const auto p = mesh.cell(cell).center();
             const auto& props = model.material_table[model.cell_material[cell]];
             const auto dof = cell;
             const mhs::expression::FieldContext context {p[0], p[1], p[2], temperature[dof], time};
@@ -699,7 +708,7 @@ MHS_API mhs_status_t mhs_compiled_assemble(
     CHECK_NULL(c);
     CHECK_NULL(temperature);
     MHS_TRY({
-        const auto cell_count = c->model.discrete.cells.size();
+        const auto cell_count = c->model().mesh.cell_count();
         if (temperature_count != cell_count) {
             SET_ERR("temperature_count must equal cell_count");
             return MHS_ERROR;
@@ -707,7 +716,7 @@ MHS_API mhs_status_t mhs_compiled_assemble(
 
         auto result = std::make_unique<mhs_operators_t>();
         result->operators
-            = mhs::solver::assemble_thermal(c->model, std::span<const double>(temperature, temperature_count), time);
+            = mhs::solver::assemble_thermal(c->model(), std::span<const double>(temperature, temperature_count), time);
         *out = result.release();
     });
 }
@@ -781,14 +790,14 @@ MHS_API mhs_status_t mhs_compiled_solve(const mhs_compiled_t* c, const mhs_study
     CHECK_NULL(c);
     MHS_TRY({
         auto so = to_solve_options(opts);
-        mhs::model::Study run;
+        mhs::solver::Study run;
         if (study) {
             switch (study->type) {
             case MHS_STUDY_STEADY:
-                run.type = mhs::model::StudyType::Steady;
+                run.type = mhs::solver::StudyType::Steady;
                 break;
             case MHS_STUDY_TRANSIENT:
-                run.type = mhs::model::StudyType::Transient;
+                run.type = mhs::solver::StudyType::Transient;
                 break;
             default:
                 throw std::invalid_argument("invalid study type");
@@ -798,12 +807,12 @@ MHS_API mhs_status_t mhs_compiled_solve(const mhs_compiled_t* c, const mhs_study
             run.output_interval = study->output_interval;
         }
 
-        if ((!state && state_count != 0) || (state && state_count != c->model.discrete.cells.size()))
+        if ((!state && state_count != 0) || (state && state_count != c->model().mesh.cell_count()))
             throw std::invalid_argument("initial state must be NULL/0 or have cell_count entries");
         const std::span<const double> init_span(state, state_count);
 
         auto result = std::make_unique<mhs_solution_t>();
-        result->sol = mhs::solver::solve(c->model, run, init_span, so);
+        result->sol = mhs::solver::solve(c->project, run, init_span, so);
         *out = result.release();
     });
 }
@@ -820,7 +829,7 @@ MHS_API mhs_status_t mhs_solution_get_info(const mhs_solution_t* s, mhs_solution
     CHECK_NULL(out);
     out->state_count = s->sol.state.size();
     out->record_count = s->sol.snapshot_times.size();
-    out->probe_count = s->sol.probe_traces.size();
+    out->probe_count = s->sol.output_traces.size();
     out->time = s->sol.time;
     out->converged = s->sol.converged ? 1 : 0;
     mhs_detail_clear_last_error();
@@ -855,11 +864,11 @@ MHS_API mhs_status_t mhs_solution_probe_get_info(
     CHECK_NULL(s);
     CHECK_NULL(name_size);
     CHECK_NULL(record_count);
-    if (index >= s->sol.probe_traces.size()) {
+    if (index >= s->sol.output_traces.size()) {
         SET_ERR("probe index out of range");
         return MHS_ERROR;
     }
-    const auto& tr = s->sol.probe_traces[index];
+    const auto& tr = s->sol.output_traces[index];
     *name_size = tr.name.size() + 1;
     *record_count = s->sol.snapshot_times.size();
     mhs_detail_clear_last_error();
@@ -871,11 +880,11 @@ MHS_API mhs_status_t mhs_solution_copy_probe(
 {
     CHECK_NULL(s);
     CHECK_NULL(name);
-    if (index >= s->sol.probe_traces.size()) {
+    if (index >= s->sol.output_traces.size()) {
         SET_ERR("probe index out of range");
         return MHS_ERROR;
     }
-    const auto& tr = s->sol.probe_traces[index];
+    const auto& tr = s->sol.output_traces[index];
     if (name_size != tr.name.size() + 1 || record_count != s->sol.snapshot_times.size()) {
         SET_ERR("probe buffer sizes do not match probe data");
         return MHS_ERROR;

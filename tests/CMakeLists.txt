@@ -5,7 +5,9 @@ file(GLOB test_sources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
 
 add_executable(mhs_tests ${test_sources})
 # Test data lives in the source tree, so the tests address it through this.
-target_compile_definitions(mhs_tests PRIVATE MHS_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_compile_definitions(mhs_tests PRIVATE
+    MHS_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+    MHS_LOG_COMPILED_LEVEL=${_MHS_LOG_COMPILED_LEVEL})
 # White-box tests reach component-internal headers that are not installed API.
 target_include_directories(mhs_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 
@@ -14,7 +16,7 @@ target_link_libraries(mhs_tests PRIVATE
     GTest::gtest_main
 )
 
-if(MHS_ENABLE_PARDISO)
+if(MHS_USE_MKL)
     target_compile_definitions(mhs_tests PRIVATE MHS_ENABLE_PARDISO)
 endif()
 

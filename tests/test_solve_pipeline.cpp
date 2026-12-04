@@ -1,4 +1,5 @@
-#include "compiler/model_compiler.hpp"
+#include "compiler/fom_compiler.hpp"
+#include "compiler/project_compiler.hpp"
 #include "solver/solver.hpp"
 #include <algorithm>
 #include <gtest/gtest.h>
@@ -9,9 +10,9 @@ static mhs::model::MeshSpec cube_mesh() { return {{0.0, 0.005, 0.01}, {0.0, 0.00
 TEST(SchedulerTest, SteadyHeatSourceProducesTemperatureGradient)
 {
     // Cube with heat source + Dirichlet on bottom + convective BC on top
-    mhs::model::ModelDefinition io;
+    mhs::model::FomDefinition io;
 
-    io.sources = {"1e6"};
+    io.sources = {{{}, "1e6"}};
     io.volumes = {{0, 0, {{mhs::model::GeometryOperation::Add, {0, 0, 0}, {0.01, 0.01, 0.01}}}}};
 
     mhs::model::MaterialSpec mat;
@@ -26,11 +27,12 @@ TEST(SchedulerTest, SteadyHeatSourceProducesTemperatureGradient)
 
     io.default_thermal_boundary = mhs::model::NeumannBoundary {};
 
-    auto model = mhs::compiler::build_model(io, cube_mesh());
+    const auto asset = std::make_shared<const mhs::model::Fom>(mhs::compiler::compile_fom(io, cube_mesh()));
+    const auto project = mhs::compiler::compile_project({{{{}, asset, {}, {}}}, {}});
 
-    auto result = mhs::solver::solve(model);
+    auto result = mhs::solver::solve(project);
 
-    EXPECT_EQ(result.state.size(), model.discrete.cells.size());
+    EXPECT_EQ(result.state.size(), asset->mesh.cell_count());
     EXPECT_TRUE(std::equal(result.state.begin(), result.state.end(), result.state.begin()));
 
     // With heat source and Dirichlet 300K at bottom, temperatures should be > 300K
@@ -43,9 +45,9 @@ TEST(SchedulerTest, SteadyHeatSourceProducesTemperatureGradient)
 
 TEST(SchedulerTest, ProbeRecorderCapturesPerStep)
 {
-    mhs::model::ModelDefinition io;
+    mhs::model::FomDefinition io;
 
-    io.sources = {"1e8"};
+    io.sources = {{{}, "1e8"}};
     io.volumes = {{0, 0, {{mhs::model::GeometryOperation::Add, {0, 0, 0}, {0.01, 0.01, 0.01}}}}};
 
     mhs::model::MaterialSpec mat;
@@ -74,12 +76,13 @@ TEST(SchedulerTest, ProbeRecorderCapturesPerStep)
     boundary.regions.push_back({mhs::model::Axis::Z, 0.0, {0.0, 0.01, 0.0, 0.01}});
     io.thermal_boundaries.push_back(boundary);
 
-    auto model = mhs::compiler::build_model(io, cube_mesh());
+    const auto asset = std::make_shared<const mhs::model::Fom>(mhs::compiler::compile_fom(io, cube_mesh()));
+    const auto project = mhs::compiler::compile_project({{{{}, asset, {}, {}}}, {}});
 
-    mhs::model::Study study {mhs::model::StudyType::Transient, 300.0, 5.0, 1.0};
-    auto result = mhs::solver::solve(model, study);
+    mhs::solver::Study study {mhs::solver::StudyType::Transient, 300.0, 5.0, 1.0};
+    auto result = mhs::solver::solve(project, study);
 
-    const auto& traces = result.probe_traces;
+    const auto& traces = result.output_traces;
     ASSERT_EQ(traces.size(), 2u);
     EXPECT_EQ(traces[0].name, "center");
     EXPECT_EQ(traces[1].name, "z0");
@@ -106,9 +109,9 @@ TEST(SchedulerTest, ProbeRecorderCapturesPerStep)
 
 TEST(SchedulerTest, ProbeRecorderUsesCurrentTimeForTimeDependentBC)
 {
-    mhs::model::ModelDefinition io;
+    mhs::model::FomDefinition io;
 
-    io.sources = {"0"};
+    io.sources = {{{}, "0"}};
     io.volumes = {{0, 0, {{mhs::model::GeometryOperation::Add, {0, 0, 0}, {0.01, 0.01, 0.01}}}}};
 
     mhs::model::MaterialSpec mat;
@@ -131,12 +134,13 @@ TEST(SchedulerTest, ProbeRecorderUsesCurrentTimeForTimeDependentBC)
     boundary.regions.push_back({mhs::model::Axis::Z, 0.0, {0.0, 0.01, 0.0, 0.01}});
     io.thermal_boundaries.push_back(boundary);
 
-    auto model = mhs::compiler::build_model(io, cube_mesh());
+    const auto asset = std::make_shared<const mhs::model::Fom>(mhs::compiler::compile_fom(io, cube_mesh()));
+    const auto project = mhs::compiler::compile_project({{{{}, asset, {}, {}}}, {}});
 
-    mhs::model::Study study {mhs::model::StudyType::Transient, 300.0, 5.0, 1.0};
-    auto result = mhs::solver::solve(model, study);
+    mhs::solver::Study study {mhs::solver::StudyType::Transient, 300.0, 5.0, 1.0};
+    auto result = mhs::solver::solve(project, study);
 
-    const auto& traces = result.probe_traces;
+    const auto& traces = result.output_traces;
     ASSERT_EQ(traces.size(), 1u);
     const auto& tr = traces[0];
     ASSERT_GE(result.snapshot_times.size(), 6u);

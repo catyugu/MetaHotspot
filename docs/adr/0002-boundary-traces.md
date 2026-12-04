@@ -13,18 +13,12 @@ thermal conditions must be evaluated at physical surface temperature.
 
 ## Decision
 
-`DiscreteMesh::facets` is the unique collection of rectangular flux integration
-regions. `Facet` stores adjacent cells (one invalid for an exterior surface), normal
-axis, plane coordinate and tangential bounds. It supplies area, center, owner,
-outward sign and membership. `FacetId` identifies one canonical integration region.
-
-The geometry compiler partitions exterior facets against the union of thermal and
-fluid boundary region cuts **before** building cell-facet incidence. A partially
-covered rectangle creates several Facets, including uncovered pieces. The compiler
-then independently binds thermal conditions to `Model::facet_thermal_condition`
-and fluid boundaries to those same FacetIds. Later regions take precedence within
-each physics. The default thermal condition applies to uncovered exterior facets.
-Internal facet geometry does not depend on exterior boundary assignments.
+Each `ExteriorFacet` stores a rectangular `Facet`, the owner CellId and the
+thermal boundary group. The geometry compiler partitions exterior faces at
+thermal and fluid region cuts, including uncovered pieces. FacetIds are grouped
+by owner and fluid tags are consumed during preprocessing. Later regions take
+precedence within each physics. Uncovered pieces use the default thermal law.
+Internal neighbors come from the Cartesian index.
 
 For cell temperature `T`, trace `lambda`, normal conductivity `k`, center-to-wall
 distance `d`, and facet area `A`, conductive flux is `F = k A (T - lambda) / d`.
@@ -32,9 +26,8 @@ distance `d`, and facet area `A`, conductive flux is `F = k A (T - lambda) / d`.
 Dirichlet prescribes `lambda` independently of temperature; Neumann satisfies
 `F + A q(lambda) = 0` where positive `q` is inward. Convection equates `F` to
 `A h(lambda) (lambda - T_inf(lambda))`. Boundary expressions receive the surface
-trace as their temperature variable. `evaluate_boundary` accepts an expression
-context, integration area, and cell-to-wall conductance, independently of mesh
-geometry or topology.
+trace as their temperature variable. `evaluate_boundary` takes the integration
+patch, internal temperature, time and area-specific cell-to-wall resistance.
 
 Each local trace is eliminated by static condensation. Trace-independent laws
 use analytic formulas and temperature-dependent laws use a bracketed scalar solve.

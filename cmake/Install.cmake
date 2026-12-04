@@ -4,9 +4,12 @@
 include(CMakePackageConfigHelpers)
 
 set(_mhs_targets mhs_metahotspot mhs_core mhs_model mhs_expression mhs_linear
-    mhs_compiler mhs_solver mhs_logging)
+    mhs_compiler mhs_solver mhs_logging mhs_io)
 if(MHS_BUILD_C_API)
     list(APPEND _mhs_targets mhs_c_api)
+endif()
+if(MHS_BUILD_EROM)
+    list(APPEND _mhs_targets mhs_erom_extraction)
 endif()
 
 install(TARGETS ${_mhs_targets} EXPORT MetaHotspotTargets
@@ -23,8 +26,12 @@ if(MHS_BUILD_APPS)
     install(TARGETS metahotspot RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
+if(MHS_BUILD_EROM)
+    install(TARGETS metahotspot-erom RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+
 # Runtime DLLs of the installed binaries; the MSVC C runtime is not among them.
-mhs_install_windows_runtime(TARGETS metahotspot mhs_c_api
+mhs_install_windows_runtime(TARGETS metahotspot metahotspot-erom mhs_c_api
     DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # Licence and readme ship with the installed package.

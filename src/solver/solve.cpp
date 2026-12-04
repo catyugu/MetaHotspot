@@ -2,13 +2,14 @@
 #include "core/csr_ops.hpp"
 #include "core/vector.hpp"
 #include "logging/logger.hpp"
+#include "project_output.hpp"
 #include "solver/assembler.hpp"
 #include "solver/nonlinear_solver.hpp"
 #include "solver/solver.hpp"
-#include "thermal_reconstruction.hpp"
 #include <atstep/settings.hpp>
 #include <atstep/stepper.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -50,8 +51,33 @@ namespace mhs::solver {
                 opts.nonlinear_absolute_tolerance};
         }
 
+        core::Vector<double> initial_values(
+            const model::Project& project, const Study& study, std::span<const double> initial_state)
+        {
+            const auto count = project.dof_count();
+            if (count == 0)
+                throw std::invalid_argument("solve: project has no degrees of freedom");
+            if (!std::isfinite(study.initial_temperature))
+                throw std::invalid_argument("solve: initial temperature must be finite");
+            if (!initial_state.empty()) {
+                if (initial_state.size() != count)
+                    throw std::invalid_argument("solve: initial_state size must match the project DOF count");
+                return {initial_state.begin(), initial_state.end()};
+            }
+
+            core::Vector<double> state(count);
+            const auto components = project.components();
+            for (std::size_t i = 0; i < components.size(); ++i)
+                if (std::holds_alternative<std::shared_ptr<const model::Erom>>(components[i].asset))
+                    state[project.dof_offset(i)] = study.initial_temperature;
+                else
+                    std::fill_n(state.begin() + project.dof_offset(i), project.dof_size(i), study.initial_temperature);
+            return state;
+        }
+
         mhs::solver::Solution solve_steady(const SystemAssembler& assemble, mhs::core::Vector<double> state,
-            mhs::linear::SolverPtr& solver, const NonLinearConfig& nl_config, const StateObserver& observe)
+            mhs::linear::SolverPtr& solver, const NonLinearConfig& nl_config, const StateObserver& observe,
+            bool store_states)
         {
             const auto state_count = state.size();
             mhs::solver::Solution result;
@@ -65,13 +91,14 @@ namespace mhs::solver {
             result.time = 0.0;
             result.converged = nonlinear_result;
             result.snapshot_times.push_back(0.0);
-            result.snapshot_states = result.state;
+            if (store_states)
+                result.snapshot_states = result.state;
             if (observe)
                 observe(0.0, result.state);
             return result;
         }
 
-        mhs::solver::Solution solve_transient(const mhs::model::Study& study, const SystemAssembler& assemble,
+        mhs::solver::Solution solve_transient(const mhs::solver::Study& study, const SystemAssembler& assemble,
             mhs::core::Vector<double> state, mhs::linear::SolverPtr& solver, const SolveOptions& opts,
             const NonLinearConfig& nl_config, const StateObserver& observe)
         {
@@ -131,7 +158,8 @@ namespace mhs::solver {
             hooks.on_store = [&](double time, const State& value, bool) {
                 const auto& stored = time == study.duration ? stepper.state() : value;
                 result.snapshot_times.push_back(time);
-                result.snapshot_states.insert(result.snapshot_states.end(), stored.begin(), stored.end());
+                if (opts.store_snapshot_states)
+                    result.snapshot_states.insert(result.snapshot_states.end(), stored.begin(), stored.end());
                 if (observe)
                     observe(time, stored);
             };
@@ -147,7 +175,7 @@ namespace mhs::solver {
 
     } // namespace
 
-    Solution solve_system(const mhs::model::Study& study, const SystemAssembler& assemble, core::Vector<double> state,
+    Solution solve_system(const mhs::solver::Study& study, const SystemAssembler& assemble, core::Vector<double> state,
         const SolveOptions& opts, const StateObserver& observe)
     {
         if (!assemble)
@@ -156,52 +184,25 @@ namespace mhs::solver {
             throw std::invalid_argument("solve_system: initial_state is empty");
         auto solver = linear::create_solver(build_solver_spec(opts));
         const auto nl_config = build_nonlinear_config(opts);
-        if (study.type == mhs::model::StudyType::Steady)
-            return solve_steady(assemble, std::move(state), solver, nl_config, observe);
+        if (study.type == mhs::solver::StudyType::Steady)
+            return solve_steady(assemble, std::move(state), solver, nl_config, observe, opts.store_snapshot_states);
         return solve_transient(study, assemble, std::move(state), solver, opts, nl_config, observe);
     }
 
-    mhs::solver::Solution solve(const mhs::model::Model& model, const mhs::model::Study& study,
-        std::span<const double> initial_state, const SolveOptions& options)
+    Solution solve(const model::Project& project, const Study& study, std::span<const double> initial_state,
+        const SolveOptions& options)
     {
-        const auto cell_count = model.discrete.cells.size();
-        if (cell_count == 0) {
-            throw std::invalid_argument("solve: model has zero cells");
-        }
-
-        if (!std::isfinite(study.initial_temperature))
-            throw std::invalid_argument("solve: initial temperature must be finite");
-
-        mhs::core::Vector<double> state;
-        if (initial_state.empty()) {
-            state.assign(cell_count, study.initial_temperature);
-        }
-        else {
-            if (initial_state.size() != cell_count) {
-                throw std::invalid_argument("solve: initial_state size (" + std::to_string(initial_state.size())
-                    + ") must equal cell_count (" + std::to_string(cell_count) + ")");
-            }
-            state.assign(initial_state.begin(), initial_state.end());
-        }
-
-        ThermalAssembler assembler(model);
-        SystemAssembler assemble = [&](std::span<const double> current, double time) -> const Operators& {
+        auto state = initial_values(project, study, initial_state);
+        auto traces = project_outputs(project);
+        ProjectAssembler assembler(project);
+        auto assemble = [&](std::span<const double> current, double time) -> const Operators& {
             return assembler.assemble(current, time);
         };
-
-        mhs::core::Vector<ProbeTrace> probe_traces;
-        for (const auto& probe : model.point_probes)
-            probe_traces.push_back({probe.name, {}});
-        StateObserver observe = [&](double time, std::span<const double> accepted_state) {
-            for (std::size_t i = 0; i < model.point_probes.size(); ++i) {
-                const auto& probe = model.point_probes[i];
-                probe_traces[i].values.push_back(sample_point(model, accepted_state, time, probe.cell, probe.point));
-            }
-        };
-
-        auto sol = solve_system(study, assemble, std::move(state), options, observe);
-        sol.probe_traces = std::move(probe_traces);
-        return sol;
+        auto observe
+            = [&](double time, std::span<const double> accepted) { sample_outputs(project, traces, accepted, time); };
+        auto solution = solve_system(study, assemble, std::move(state), options, observe);
+        solution.output_traces = std::move(traces);
+        return solution;
     }
 
 } // namespace mhs::solver

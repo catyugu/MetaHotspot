@@ -1,5 +1,6 @@
 #include "cli.hpp"
-#include "compiler/model_compiler.hpp"
+#include "compiler/fom_compiler.hpp"
+#include "compiler/project_compiler.hpp"
 #include "logging/logger.hpp"
 #include "output/vtu.hpp"
 #include "postprocess.hpp"
@@ -41,28 +42,32 @@ int main(int argc, char* argv[])
         MHS_LOG_INFO("Loaded {} volumes, {} materials, {} boundaries", definition.model.volumes.size(),
             definition.model.materials.size(), definition.model.thermal_boundaries.size());
 
-        auto model = mhs::compiler::build_model(definition.model, definition.mesh);
+        const auto asset
+            = std::make_shared<const mhs::model::Fom>(mhs::compiler::compile_fom(definition.model, definition.mesh));
+        const auto project = mhs::compiler::compile_project({{{{}, asset, {}, {}}}, {}});
+        const auto& model = *asset;
 
-        MHS_LOG_INFO("Compiled {} cells and {} facets", model.discrete.cells.size(), model.discrete.facets.size());
+        MHS_LOG_INFO(
+            "Compiled {} cells and {} exterior facets", model.mesh.cell_count(), model.mesh.exterior_facets.size());
 
         // Run simulation via the standard solve entry point
         MHS_LOG_INFO("Running simulation...");
-        auto result = mhs::solver::solve(model, definition.study);
+        auto result = mhs::solver::solve(project, definition.study);
 
         MHS_LOG_INFO("Simulation complete.");
         const auto& solution = result.state;
 
-        const auto& grid = definition.mesh;
-        const std::array<std::size_t, 3> shape {grid.x_vertices.size(), grid.y_vertices.size(), grid.z_vertices.size()};
+        const auto& axes = model.mesh.vertices;
+        const std::array<std::size_t, 3> shape {axes[0].size(), axes[1].size(), axes[2].size()};
         // Write outputs
         // VTU: writes cell-centered body temperature directly (no node interpolation)
-        mhs::app::output::write_vtu(output_vtu, model.discrete, solution);
+        mhs::app::output::write_vtu(output_vtu, model.mesh, solution);
         MHS_LOG_INFO("VTU written to: {}", output_vtu);
 
         // XML output uses node-centered data (interpolated from cell centers)
-        auto node_temperature = mhs::app::postprocess::interpolate_cell_to_node(model, grid, solution, result.time);
+        auto node_temperature = mhs::app::postprocess::interpolate_cell_to_node(model, solution, result.time);
         mhs::app::pta::write_xml(
-            input_path, output_xml, shape, node_temperature, result.probe_traces, result.snapshot_times);
+            input_path, output_xml, shape, node_temperature, result.output_traces, result.snapshot_times);
         MHS_LOG_INFO("XML written to: {}", output_xml);
 
         // Print statistics

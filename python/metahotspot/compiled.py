@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 if TYPE_CHECKING:
-    from metahotspot.model import Study
+    from metahotspot.solution import Study
 
 from metahotspot._compiled_data import CompiledFields, Operators
 from metahotspot._error import check
@@ -114,8 +114,8 @@ _COMPILED_FIELD_SPECS = (
     ("cell_min", ctypes.c_double, np.float64, "cell_count", 3),
     ("cell_max", ctypes.c_double, np.float64, "cell_count", 3),
     ("material_id", ctypes.c_uint32, np.uint32, "cell_count", 1),
-    ("facet_minus", ctypes.c_uint32, np.uint32, "facet_count", 1),
-    ("facet_plus", ctypes.c_uint32, np.uint32, "facet_count", 1),
+    ("facet_owner", ctypes.c_uint32, np.uint32, "facet_count", 1),
+    ("facet_normal", ctypes.c_int32, np.int32, "facet_count", 1),
     ("facet_axis", ctypes.c_int32, np.int32, "facet_count", 1),
     ("facet_coordinate", ctypes.c_double, np.float64, "facet_count", 1),
     ("facet_bounds", ctypes.c_double, np.float64, "facet_count", 4),
@@ -245,7 +245,7 @@ def _assembled_operators(dll, handle, state: np.ndarray, time: float):
 
 
 class Compiled(OwnedHandle):
-    """Read-only compiled runtime model. Use ``Model.compile()``."""
+    """Read-only compiled runtime model. Use ``Fom.compile()``."""
 
     def __init__(self, dll, handle) -> None:
         super().__init__(dll, handle, dll.mhs_compiled_destroy)

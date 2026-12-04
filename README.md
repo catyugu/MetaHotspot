@@ -60,7 +60,7 @@ Windows 预构建 SDK 提供 MSVC 和 clang-cl Release 版本，随包携带 TBB
 实验项目通过 `add_subdirectory(path/to/MetaHotspot)` 引入源码，或把安装目录加入
 `CMAKE_PREFIX_PATH` 后调用 `find_package(MetaHotspot 1 CONFIG REQUIRED)`。
 两种方式均使用 `target_link_libraries(your_target PRIVATE mhs::metahotspot)` 接入 C++ 库，
-通过 `<model/model_definition.hpp>`、`<compiler/model_compiler.hpp>`、`<solver/solver.hpp>` 使用现有接口。
+通过 `<model/fom_definition.hpp>`、`<compiler/fom_compiler.hpp>`、`<solver/solver.hpp>` 使用现有接口。
 C 接口使用 `mhs::c_api` 目标与 `<metahotspot_c_api.h>`。
 
 各 C++ 组件也可分别链接，源码接入与安装后的目标名称相同。每个目标会传递自身所需的
@@ -74,7 +74,7 @@ C 接口使用 `mhs::c_api` 目标与 `<metahotspot_c_api.h>`。
 ## Python 包
 
 建模接口与示例见[建模契约](docs/design/io-structure.md#c-abi--python)。
-Python 使用 `SurfaceRegion` 统一指定热与流体边界，探针和 study 设置属于 `Model`。
+Python 使用 `SurfaceRegion` 统一指定热与流体边界，探针和 study 设置属于 `Fom`。
 
 Python 包是对 C API 的 `ctypes` 封装，源码在 `python/metahotspot/`，构建由根目录的
 `pyproject.toml`（scikit-build-core）驱动：轮子里包含本项目编译出的 C API 动态库及其运行时依赖，
@@ -105,7 +105,7 @@ solution = compiled.solve(opts=SolveOptions(
 
 - 语言：C++20
 - 构建系统：CMake
-- 命名空间：SDK 使用 `mhs::core`、`mhs::expression`、`mhs::model`、`mhs::linear`、`mhs::compiler`、`mhs::solver` 和 `mhs::logger`。CLI 兼容层统一位于 `mhs::app::{cli,pta,output,postprocess}`，不随 SDK 导出。单文件私有实现使用匿名命名空间。
+- 命名空间：SDK 使用 `mhs::core`、`mhs::expression`、`mhs::model`、`mhs::io`、`mhs::linear`、`mhs::compiler`、`mhs::solver` 和 `mhs::logger`。应用实现位于 `mhs::app::{cli,pta,output,postprocess,erom}`，不随 SDK 导出。单文件私有实现使用匿名命名空间。
 - 编译选项：项目目标通过 `mhs_options` 使用 `/W4` 或 `-Wall -Wextra -Wpedantic`；`MHS_WERROR=ON` 时加 `/WX` 或 `-Werror`。第三方头文件按 SYSTEM 引入，其告警不进入本项目策略。
 - 通用设计模式：面向数据设计。尽可能使用 POD 和纯函数。无多层继承。
 - 多线程：尽可能使用无锁数据结构。利用 tbb 进行多线程。
@@ -119,7 +119,7 @@ solution = compiled.solve(opts=SolveOptions(
 
 构建目标、目录归属和命名空间规则见[项目结构](docs/design/project-structure.md)；本节只说明运行期数据契约。
 
-运行期以 `DiscreteMesh`（控制体、唯一有向面片和 CSR 关联）及独立的材料、体积与边界积分数据为契约；主温度状态按 CellId 编号，每个外边界积分片具有局部温度迹。迹在局部边界方程中求解并凝聚，因此全局算子仍是单元规模。装配、流体、采样、VTU 和 Python 宏模型使用显式面片关联。`compiler/cartesian_mesh.cpp` 将用户提供的笛卡尔顶点坐标轴转换为此契约；C++ / C / Python 公开建模入口不接收外部离散网格。编译器校验坐标轴与边界区域，材料对齐及 TPFA 适用条件仍由调用者保证。
+FOM 的 `ConformalMesh` 保存三轴顶点坐标和有效单元的双向索引。内部导热、流体输运和温度重建通过网格索引获取邻居。显式面片只用于外表面积分和跨组件接触，边界温度迹在局部方程中求解并凝聚到单元系统。编译器校验坐标轴、盒面对齐和边界区域。
 
 当前通量方法适用于正交、轴对齐控制体与对角导热张量；不生成或加密网格。接口和数据顺序见[数据流与设计原则](docs/design/data-flow.md)。
 
@@ -153,10 +153,10 @@ metahotspot --output-vtu /tmp/out.vtu \
 ## 第三方依赖
 
 - **CPM**：仅负责配置阶段的依赖获取与复用，不进入 SDK 运行时接口。
-- **tinyxml2**：（仅 APP）PTA XML 兼容层的解析和 DOM 操作。
+- **tinyxml2**：EROM 原生 XML 与 PTA XML 的解析和 DOM 操作。沿用 CPM 的常规依赖获取方式，在 IO 和应用实现中 PRIVATE 链接；公开 API 不使用 tinyxml2 类型。静态 SDK 的链接闭包由 CMake package config 解析。
 - **spdlog**：结构化日志，由 `mhs_logging`（`mhs::logger`）封装。
 - **muparser**：数学表达式解析和即时编译。由 `mhs_expression` 用于评估用户定义的函数、材料律、边界条件。
-- **Eigen**：仅供内部小规模 QR 与可选 MKL/Pardiso 实现使用，不随 SDK 导出。基础容器是 `core::Vector`、`core::Matrix` 和 `core::CSRMatrix`；AMGCL 直接读取 CSR。
+- **Eigen**：用于内部小规模线性代数、EROM 算子校验和可选 MKL/Pardiso 实现，不随 SDK 导出。基础容器是 `core::Vector`、`core::Matrix` 和 `core::CSRMatrix`；AMGCL 直接读取 CSR。
 - **AMGCL**：代数多重网格预条件与 CG 求解，编入 `mhs_linear`。
 - **OpenMP**：AMGCL 的线程后端。muparser 关闭其 OpenMP 后端，表达式求值由 TBB 并行调度。
 - **GTest**：单元测试框架，用例由 CTest 发现并运行。
@@ -178,3 +178,9 @@ metahotspot --output-vtu /tmp/out.vtu \
 及 C API `mhs_log_set_level()`、Python `set_log_level()` 可在运行时覆盖环境配置。
 日志设置仅影响 MetaHotspot 自身，初始化不会修改宿主程序的 spdlog 配置。
 `init()` 应在启动阶段、并发输出日志之前调用。
+
+### FOM–EROM 混合工程
+
+C++ SDK 支持通过表面接触连接详细模型与可复用的 EROM。原生 `mhs::erom_extraction` 接受
+`FomDefinition` 和 `MeshSpec`，按各组 HTC 范围和统一容差提取、校验并写出原生 XML。独立应用 `metahotspot-erom --input project.xml --output package.xml` 接收带 `EromExtraction` 配置的 PTA XML。
+使用方式和文件布局见[混合工程与 EROM 提取文档](docs/erom.md)。
