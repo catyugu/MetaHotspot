@@ -1,4 +1,4 @@
-add_library(mhs_erom_extraction STATIC
+add_library(mhs_erom_extraction OBJECT
     prepare.cpp
     extract.cpp
     basis.cpp
