@@ -180,8 +180,9 @@ namespace {
             EXPECT_NEAR(reduced.output_traces[0].values[i], detailed.output_traces[0].values[i], 1e-4);
             EXPECT_NEAR(reduced.output_traces[1].values[i], (t[0] + t[1]) / 2, 1e-4);
             EXPECT_NEAR(reduced.output_traces[2].values[i], (t[4] + t[5]) / 2, 1e-4);
-            if (i == 0 && study.type == mhs::solver::StudyType::Transient)
+            if (i == 0 && study.type == mhs::solver::StudyType::Transient) {
                 EXPECT_NEAR(reduced.output_traces[0].values[i], study.initial_temperature, 1e-10);
+            }
         }
         const auto& t = detailed.state;
         EXPECT_GT(std::abs(detailed.output_traces[0].values.back() - (t[2] + t[3]) / 2), 0.01);
