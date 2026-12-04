@@ -1,11 +1,11 @@
 add_library(mhs_erom_extraction OBJECT
-    prepare.cpp
-    extract.cpp
+    preparation.cpp
+    extraction.cpp
     basis.cpp
     spectrum.cpp
     compression.cpp
     amg_solver.cpp
-    writer.cpp
+    output.cpp
 )
 target_link_libraries(mhs_erom_extraction
     PUBLIC mhs_model

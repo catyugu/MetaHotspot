@@ -1,4 +1,4 @@
-#include "extraction_detail.hpp"
+#include "reduction.hpp"
 
 #include <Eigen/QR>
 #include <Eigen/SVD>

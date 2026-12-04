@@ -1,5 +1,4 @@
 #include "amg_solver.hpp"
-#include "solver/thermal_physics.hpp"
 
 #include <Eigen/Cholesky>
 #include <algorithm>
@@ -8,25 +7,6 @@
 #include <stdexcept>
 
 namespace mhs::app::erom {
-    void Prepared::set_conductances(Eigen::Ref<Vector> values, const Vector& h) const
-    {
-        for (Eigen::Index group = 0; group < h.size(); ++group)
-            for (auto id = training[group].begin; id < training[group].end; ++id)
-                values[id] = solver::convection_conductance(facets[id].area(), h[group], R[id]);
-    }
-
-    void Prepared::set_default_conductances(Eigen::Ref<Vector> values) const
-    {
-        for (Eigen::Index id = 0; id < values.size(); ++id)
-            values[id] = solver::convection_conductance(facets[id].area(), default_htc[id], R[id]);
-    }
-
-    void Prepared::add_boundary(Eigen::Ref<Vector> cell_values, Eigen::Ref<const Vector> facet_values) const
-    {
-        for (std::size_t i = 0; i < boundary_cells.size(); ++i)
-            cell_values[boundary_cells[i]] += facet_values[static_cast<Eigen::Index>(i)];
-    }
-
     namespace {
         core::Vector<int> connected_regions(const Sparse& K)
         {
