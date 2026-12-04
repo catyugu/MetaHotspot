@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 
 namespace mhs::app::pta {
@@ -176,7 +177,7 @@ namespace mhs::app::pta {
     ModelInput read_model(const tinyxml2::XMLElement& structure, bool extraction)
     {
         Definition def;
-        core::Vector<model::BoundaryGroupId> boundary_ids;
+        std::unordered_set<std::string> boundary_names;
         mhs::model::ThermalBoundary default_thermal_boundary = mhs::model::NeumannBoundary {};
         const auto* root = &structure;
 
@@ -488,6 +489,12 @@ namespace mhs::app::pta {
                 mhs::model::ThermalBoundarySpec boundary;
                 if (const XMLElement* name = child_by_local_name(bound_elem, "Name"))
                     boundary.name = get_text(name);
+                if (extraction) {
+                    if (boundary.name.empty())
+                        throw std::invalid_argument("PTA Boundary requires Name for EROM extraction");
+                    if (!boundary_names.insert(boundary.name).second)
+                        throw std::invalid_argument("duplicate PTA Boundary Name: " + boundary.name);
+                }
 
                 auto regions = read_face_key_regions(bound_elem);
 
@@ -516,7 +523,6 @@ namespace mhs::app::pta {
                             "fluid boundary fields do not match ThermalBoundary i:type: " + type_str);
                     if (fluid_boundary.regions.empty())
                         throw std::runtime_error("fluid boundary has no FaceKeys regions");
-                    boundary_ids.push_back(core::invalid_id);
                     def.model.fluid_boundaries.push_back(std::move(fluid_boundary));
                     continue;
                 }
@@ -553,7 +559,6 @@ namespace mhs::app::pta {
                     }
                 }
 
-                boundary_ids.push_back(static_cast<model::BoundaryGroupId>(def.model.thermal_boundaries.size()));
                 def.model.thermal_boundaries.push_back(std::move(boundary));
             }
         }
@@ -614,7 +619,7 @@ namespace mhs::app::pta {
 
         def.model.default_thermal_boundary = std::move(default_thermal_boundary);
         normalize(def, extraction);
-        return {std::move(def.model), std::move(def.mesh), std::move(boundary_ids)};
+        return {std::move(def.model), std::move(def.mesh)};
     }
 
     static mhs::solver::StudyType parse_study_type(const std::string& val)

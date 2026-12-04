@@ -72,7 +72,7 @@ combined.
 <EromExtraction version="1">
     <Tolerance>1e-3</Tolerance>
     <BoundaryGroups>
-        <BoundaryGroup index="0">
+        <BoundaryGroup Name="boundary1">
             <HtcMin>1</HtcMin>
             <HtcMax>10000</HtcMax>
         </BoundaryGroup>
@@ -81,9 +81,11 @@ combined.
 ```
 
 `Tolerance` is optional (default 1e-3), finite and strictly between zero and
-one. At least one boundary group is required. `index` is the zero-based
-position of the original `Boundaries/Boundary` element, not the compiled
-group ID. References must be unique and identify explicit convection groups.
+one. At least one boundary group is required. Each original
+`Boundaries/Boundary` must have a nonempty, unique `Name` for extraction.
+The case-sensitive `BoundaryGroup Name` attribute refers to that name, not
+its position in the document. Leading and trailing XML whitespace is ignored.
+References must be unique and identify explicit convection groups.
 HTC limits are finite positive SI W/(m² K), with max >= min. Every original
 region must have positive area, be covered by actual exterior facets and lie
 on one of the six planes of the active model AABB. A group may span multiple
