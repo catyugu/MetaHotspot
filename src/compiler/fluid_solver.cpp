@@ -1,13 +1,15 @@
 #include "fluid_solver.hpp"
 #include "fluid_physics.hpp"
 
-#include <Eigen/SparseCholesky>
+#include "linear/solver.hpp"
+#include <Eigen/SparseCore>
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <map>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 
 namespace mhs::compiler::fluid {
@@ -81,13 +83,40 @@ namespace mhs::compiler::fluid {
                 outer(entries, form, scale / 2);
             }
         }
-        Vector solve_schur(Sparse R, Sparse B, Vector f, Vector b)
+        linear::SolverPtr make_amg(const Sparse& a, double tolerance)
+        {
+            Eigen::SparseMatrix<double, Eigen::RowMajor> csr = a;
+            csr.makeCompressed();
+            const auto n = static_cast<std::size_t>(csr.rows());
+            const auto nnz = static_cast<std::size_t>(csr.nonZeros());
+            auto solver = linear::create_solver({linear::SolverType::Amg, {tolerance, 1000}});
+            solver->compute({n, n, {csr.outerIndexPtr(), n + 1}, {csr.innerIndexPtr(), nnz}, {csr.valuePtr(), nnz}});
+            return solver;
+        }
+        Vector solve_amg(linear::Solver& solver, const Vector& rhs)
+        {
+            Vector x = Vector::Zero(rhs.size());
+            const auto n = static_cast<std::size_t>(rhs.size());
+            const auto result = solver.solve({rhs.data(), n}, {x.data(), n});
+            if (!result.success || !x.allFinite())
+                throw std::runtime_error("hydraulic AMG failed: " + std::to_string(result.iterations)
+                    + " iterations, residual " + std::to_string(result.relative_residual));
+            return x;
+        }
+
+        Vector solve_hydraulic_system(
+            Sparse R, Sparse B, Vector f, Vector b, const Vector& drag, Vector pressure_mass)
         {
             // Equilibrate both blocks. Coordinates of the momentum block are
             // face volume flux divided by area, and auxiliary tangential traces.
             const Vector d = R.diagonal().array().sqrt().inverse();
             if (!d.allFinite() || (d.array() <= 0).any())
                 throw std::runtime_error("invalid hydraulic momentum diagonal");
+            // The Darcy resistance is a pressure preconditioner only; it never
+            // changes the momentum operator or the converged face fluxes.
+            const Vector inv_drag = drag.array().sqrt().inverse();
+            const Sparse Bd = B * inv_drag.asDiagonal();
+            Sparse SD = Bd * Bd.transpose();
             R = d.asDiagonal() * R * d.asDiagonal();
             B = B * d.asDiagonal();
             f.array() *= d.array();
@@ -96,7 +125,8 @@ namespace mhs::compiler::fluid {
             if (!s.allFinite() || (s.array() <= 0).any())
                 throw std::runtime_error("invalid hydraulic pressure diagonal");
             B = s.asDiagonal() * B;
-            S0 = s.asDiagonal() * S0 * s.asDiagonal();
+            SD = s.asDiagonal() * SD * s.asDiagonal();
+            pressure_mass.array() /= s.array().square();
             b.array() *= s.array();
             const double scale = std::max(f.norm(), b.norm());
             if (scale == 0)
@@ -105,40 +135,95 @@ namespace mhs::compiler::fluid {
                 throw std::runtime_error("invalid hydraulic load scale");
             f /= scale;
             b /= scale;
-            Eigen::SimplicialLDLT<Sparse> momentum(R);
-            if (momentum.info() != Eigen::Success || (momentum.vectorD().array() <= 0).any())
-                throw std::runtime_error("hydraulic momentum is not positive definite");
-            if (B.rows() == 0)
-                return (scale * d.array() * momentum.solve(f).array()).matrix();
-            Eigen::SimplicialLDLT<Sparse> preconditioner(S0);
-            if (preconditioner.info() != Eigen::Success || (preconditioner.vectorD().array() <= 0).any())
-                throw std::runtime_error("hydraulic pressure preconditioner is not positive definite");
-            const Sparse Bt = B.transpose();
-            const Vector rhs = B * momentum.solve(f) - b;
-            Vector lambda = Vector::Zero(B.rows()), r = rhs;
-            Vector z = preconditioner.solve(r), direction = z;
-            double rz = r.dot(z);
-            constexpr double tolerance = 1e-10;
-            const double target = tolerance * std::max({1.0, rhs.norm(), b.norm()});
-            int iteration = 0;
-            while (r.norm() > target && iteration++ < 1000) {
-                const Vector product = B * momentum.solve(Bt * direction);
-                const double curvature = direction.dot(product);
-                if (!positive(curvature) || !positive(rz))
-                    throw std::runtime_error("hydraulic pressure CG lost positive curvature");
-                const double step = rz / curvature;
-                lambda += step * direction;
-                r -= step * product;
-                z = preconditioner.solve(r);
-                const double next = r.dot(z);
-                direction = z + (next / rz) * direction;
-                rz = next;
+            if (B.rows() == 0) {
+                auto solver = make_amg(R, 1e-12);
+                const Vector x = solve_amg(*solver, f);
+                if (!((R * x - f).norm() <= 1e-10 * f.norm()))
+                    throw std::runtime_error("hydraulic momentum solve did not converge");
+                return (scale * d.array() * x.array()).matrix();
             }
-            const Vector x = momentum.solve(f - Bt * lambda);
-            if (!x.allFinite() || (B * x - b).norm() > 10 * target
-                || (R * x + Bt * lambda - f).norm() > 1e-8 * std::max(1.0, f.norm()))
-                throw std::runtime_error("hydraulic block solve did not converge");
-            return (scale * d.array() * x.array()).matrix();
+            // Augment only the preconditioner, after both blocks have been
+            // equilibrated. The outer residual always uses the original system.
+            constexpr double gamma = 1;
+            constexpr double inner_tolerance = 0.1;
+            const Sparse Bt = B.transpose();
+            const Sparse augmented = R + gamma * (Bt * B);
+            auto momentum = make_amg(augmented, inner_tolerance);
+            auto pressure = make_amg(SD, inner_tolerance);
+            const Eigen::Index nv = R.rows(), np = B.rows(), n = nv + np;
+            Vector rhs(n);
+            rhs << f, b;
+            auto apply = [&](const Vector& x) -> Vector {
+                Vector y(n);
+                y.head(nv) = R * x.head(nv) + Bt * x.tail(np);
+                y.tail(np) = B * x.head(nv);
+                return y;
+            };
+            auto precondition = [&](const Vector& r) -> Vector {
+                Vector z(n);
+                z.head(nv) = solve_amg(*momentum, r.head(nv) + gamma * (Bt * r.tail(np)));
+                const Vector pr = B * z.head(nv) - r.tail(np);
+                z.tail(np) = solve_amg(*pressure, pr) + ((pressure_mass.array() + gamma) * pr.array()).matrix();
+                // Lower triangular block preconditioning.
+                return z;
+            };
+            // Inexact inner AMG solves are variable preconditioners. Flexible
+            // GMRES retains their actual images instead of assuming linearity.
+            constexpr int max_iterations = 1000;
+            const int restart = static_cast<int>(std::min<Eigen::Index>(32, n));
+            const double target = 1e-10 * rhs.norm();
+            Vector x = Vector::Zero(n), r = rhs;
+            Eigen::MatrixXd basis(n, restart + 1), preconditioned(n, restart);
+            Eigen::MatrixXd H = Eigen::MatrixXd::Zero(restart + 1, restart);
+            Vector c(restart), sn(restart), g(restart + 1);
+            int iterations = 0;
+            while (r.norm() > target && iterations < max_iterations) {
+                const double beta = r.norm();
+                basis.col(0) = r / beta;
+                g.setZero();
+                g[0] = beta;
+                int k = 0;
+                for (; k < restart && iterations < max_iterations; ++k, ++iterations) {
+                    preconditioned.col(k) = precondition(basis.col(k));
+                    Vector w = apply(preconditioned.col(k));
+                    H.col(k).setZero();
+                    // Reorthogonalized modified Gram-Schmidt.
+                    for (int pass = 0; pass < 2; ++pass)
+                        for (int j = 0; j <= k; ++j) {
+                            const double a = basis.col(j).dot(w);
+                            H(j, k) += a;
+                            w -= a * basis.col(j);
+                        }
+                    H(k + 1, k) = w.norm();
+                    if (H(k + 1, k) > 0)
+                        basis.col(k + 1) = w / H(k + 1, k);
+                    for (int j = 0; j < k; ++j) {
+                        const double a = H(j, k), next = H(j + 1, k);
+                        H(j, k) = c[j] * a + sn[j] * next;
+                        H(j + 1, k) = -sn[j] * a + c[j] * next;
+                    }
+                    const double h = std::hypot(H(k, k), H(k + 1, k));
+                    if (!positive(h))
+                        throw std::runtime_error("hydraulic FGMRES breakdown");
+                    c[k] = H(k, k) / h;
+                    sn[k] = H(k + 1, k) / h;
+                    H(k, k) = h;
+                    H(k + 1, k) = 0;
+                    g[k + 1] = -sn[k] * g[k];
+                    g[k] *= c[k];
+                    if (std::abs(g[k + 1]) <= target) {
+                        ++k;
+                        ++iterations;
+                        break;
+                    }
+                }
+                const Vector y = H.topLeftCorner(k, k).triangularView<Eigen::Upper>().solve(g.head(k));
+                x += preconditioned.leftCols(k) * y;
+                r = rhs - apply(x);
+            }
+            if (!x.allFinite() || !(r.norm() <= target))
+                throw std::runtime_error("hydraulic FGMRES did not converge");
+            return (scale * d.array() * x.head(nv).array()).matrix();
         }
     }
 
@@ -407,11 +492,28 @@ namespace mhs::compiler::fluid {
         B.setFromTriplets(incidence.begin(), incidence.end());
         std::vector<Triplet>().swap(energy);
         std::vector<Triplet>().swap(incidence);
+        Vector drag = R.diagonal();
+        for (int i = 0; i < index(faces.size()); ++i) {
+            const auto& f = faces[i];
+            const int a = f.side / 2, d = (a + 1) % 3, e = (a + 2) % 3;
+            auto half_drag = [&](int c) {
+                const double H = distances[c][2 * d] + distances[c][2 * d + 1];
+                const double W = distances[c][2 * e] + distances[c][2 * e + 1];
+                return cells[c].viscosity * volume(cells[c]) * f.area / area(cells[c], a)
+                    / (2 * rectangular_permeability(H, W));
+            };
+            drag[i] = half_drag(f.cell) + (f.neighbor >= 0 ? half_drag(f.neighbor) : 0);
+        }
+        Vector pressure_mass = Vector::Zero(nr);
+        for (int c = 0; c < n; ++c)
+            if (rows[c] >= 0)
+                pressure_mass[rows[c]] = cells[c].viscosity / volume(cells[c]);
         Vector b(nr);
         for (int i = 0; i < pressure_count; ++i)
             if (rows[i] >= 0)
                 b[rows[i]] = rhs[i];
-        const Vector x = solve_schur(std::move(R), std::move(B), Eigen::Map<const Vector>(force.data(), unknowns), b);
+        const Vector x = solve_hydraulic_system(std::move(R), std::move(B),
+            Eigen::Map<const Vector>(force.data(), unknowns), std::move(b), drag, std::move(pressure_mass));
         std::vector<double> mass(faces.size());
         for (int i = 0; i < index(faces.size()); ++i) {
             const auto& f = faces[i];
