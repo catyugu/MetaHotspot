@@ -6,28 +6,27 @@
 
 namespace mhs::model {
 
-    struct FluidBoundaryTerm {
-        CellId cell;
-        double mass_flow_rate; // kg/s, negative for inflow
-        double inlet_temperature; // used for inflow only
+    struct FluidBoundaryFlux {
+        FacetId facet;
+        double volume_flux; // m^3/s, positive outward
+        double inflow_temperature; // exterior fluid temperature, used on inflow
     };
 
     struct FluidModel {
-        // Runtime topology. fluid_to_global enables fluid-only assembly;
-        // global_to_fluid also acts as the fluid membership map.
-        mhs::core::Vector<CellId> fluid_to_global;
+        // Empty for a solid-only model; otherwise indexed by CellId.
         mhs::core::Vector<FluidCellId> global_to_fluid;
 
-        // Frozen volume flux along X+, Y+, Z+ for each fluid cell.
-        // A missing fluid neighbor carries zero flux.
-        mhs::core::Vector<Vec3> positive_volume_flux;
+        // Indexed by FluidCellId. Frozen density is constant in each connected
+        // fluid region and is shared by heat capacity and mass transport.
+        mhs::core::Vector<double> density;
+
+        // Signed volume flux (m^3/s) along X+, Y+, Z+; zero at impermeable faces.
+        mhs::core::Vector<Vec3> positive_face_flux;
+        mhs::core::Vector<FluidBoundaryFlux> boundary_fluxes;
 
         // Nu / hydraulic_diameter for each fluid cell. The thermal assembly
         // evaluates h = factor * k_fluid at the current temperature.
         mhs::core::Vector<double> interface_heat_transfer_factor;
-
-        // Frozen transport contributions from exterior facets.
-        mhs::core::Vector<FluidBoundaryTerm> boundary_terms;
     };
 
 } // namespace mhs::model

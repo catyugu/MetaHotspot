@@ -187,7 +187,7 @@ namespace mhs::app::erom {
     {
         auto model = compile_input(definition, input_mesh);
         const auto& mesh = model.mesh;
-        if (mesh.cell_count() == 0 || !model.fluid.fluid_to_global.empty())
+        if (mesh.cell_count() == 0 || !model.fluid.global_to_fluid.empty())
             throw std::invalid_argument("EROM extraction requires a nonempty solid FOM");
 
         for (CellId id = 0; id < mesh.cell_count(); ++id) {

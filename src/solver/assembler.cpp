@@ -40,8 +40,7 @@ namespace mhs::solver {
               build_capacity(model.mesh.cell_count()), core::Vector<double>(model.mesh.cell_count())}
         , diagonal_positions_(operators_.K.rows())
         , conductivity_(operators_.K.rows())
-        , density_(model.fluid.fluid_to_global.size())
-        , specific_heat_(density_.size())
+        , specific_heat_(model.fluid.density.size())
     {
         const auto& A = operators_.K;
         const auto columns = A.col_idx();
@@ -70,6 +69,10 @@ namespace mhs::solver {
                 - columns.begin();
         };
         const auto& mesh = model.mesh;
+        const auto& fluid = model.fluid;
+        auto fluid_index = [&](CellId c) {
+            return fluid.global_to_fluid.empty() ? invalid_id : fluid.global_to_fluid[c];
+        };
         for (std::size_t c = 0; c < mesh.cell_count(); ++c) {
             const auto row = static_cast<SparseIndex>(c);
             const auto geometry = mesh.cell(c);
@@ -78,21 +81,15 @@ namespace mhs::solver {
             const auto& mat = model.material_table[model.cell_material[c]];
             conductivity_[c] = {mat.kx.eval(ctx), mat.ky.eval(ctx), mat.kz.eval(ctx)};
             const auto volume = geometry.volume();
-            const double rho = mat.rho.eval(ctx), cp = mat.c.eval(ctx);
+            const auto fi = fluid_index(static_cast<CellId>(c));
+            const double rho = fi == invalid_id ? mat.rho.eval(ctx) : fluid.density[fi];
+            const double cp = mat.c.eval(ctx);
             operators_.C.values()[c] = rho * cp * volume;
-            if (!density_.empty()) {
-                const auto fi = model.fluid.global_to_fluid[c];
-                if (fi != mhs::core::invalid_id) {
-                    density_[fi] = rho;
-                    specific_heat_[fi] = cp;
-                }
-            }
+            if (fi != invalid_id)
+                specific_heat_[fi] = cp;
         }
         for (const auto& term : model.source_terms)
             rhs[term.cell] += source_power(model, term, temperature[term.cell], time);
-        auto fluid_index = [&](CellId c) {
-            return c < model.fluid.global_to_fluid.size() ? model.fluid.global_to_fluid[c] : mhs::core::invalid_id;
-        };
         for (CellId i = 0; i < mesh.cell_count(); ++i) {
             const auto row = static_cast<SparseIndex>(i);
             const auto cell = mesh.cell(i);
@@ -112,8 +109,7 @@ namespace mhs::solver {
                 values[diagonal_positions_[j]] += g;
                 values[ji] -= g;
                 if ((fi != mhs::core::invalid_id) && (fj != mhs::core::invalid_id)) {
-                    const double mass
-                        = model.fluid.positive_volume_flux[fi][axis] * 0.5 * (density_[fi] + density_[fj]);
+                    const double mass = fluid.positive_face_flux[fi][axis] * fluid.density[fi];
                     if (mass != 0.0) {
                         const double enthalpy = mass * specific_heat_[(mass > 0 ? fi : fj)];
                         values[mass > 0 ? diagonal_positions_[i] : ij] += enthalpy;
@@ -122,12 +118,13 @@ namespace mhs::solver {
                 }
             }
         }
-        for (const auto& term : model.fluid.boundary_terms) {
-            const auto cell = term.cell;
-            const auto cp = specific_heat_[model.fluid.global_to_fluid[cell]];
-            const auto mass = term.mass_flow_rate;
+        for (const auto& face : fluid.boundary_fluxes) {
+            const auto cell = mesh.exterior_facets[face.facet].owner;
+            const auto fi = fluid.global_to_fluid[cell];
+            const double cp = specific_heat_[fi];
+            const double mass = face.volume_flux * fluid.density[fi];
             if (mass < 0)
-                rhs[cell] -= mass * cp * term.inlet_temperature;
+                rhs[cell] -= mass * cp * face.inflow_temperature;
             else
                 values[diagonal_positions_[cell]] += mass * cp;
         }
