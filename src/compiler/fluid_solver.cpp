@@ -31,14 +31,8 @@ namespace mhs::compiler::fluid {
             int first_cell = -1;
             double area = 0;
         };
-        double volume(const HydraulicCell& c)
-        {
-            return c.width[0] * c.width[1] * c.width[2];
-        }
-        double area(const HydraulicCell& c, int a)
-        {
-            return c.width[(a + 1) % 3] * c.width[(a + 2) % 3];
-        }
+        double volume(const HydraulicCell& c) { return c.width[0] * c.width[1] * c.width[2]; }
+        double area(const HydraulicCell& c, int a) { return c.width[(a + 1) % 3] * c.width[(a + 2) % 3]; }
         int sign(int side) { return side % 2 ? 1 : -1; }
         bool positive(double x) { return std::isfinite(x) && x > 0; }
         int index(std::size_t n)
@@ -104,8 +98,7 @@ namespace mhs::compiler::fluid {
             return x;
         }
 
-        Vector solve_hydraulic_system(
-            Sparse R, Sparse B, Vector f, Vector b, const Vector& drag, Vector pressure_mass)
+        Vector solve_hydraulic_system(Sparse R, Sparse B, Vector f, Vector b, const Vector& drag, Vector pressure_mass)
         {
             // Equilibrate both blocks. Coordinates of the momentum block are
             // face volume flux divided by area, and auxiliary tangential traces.
@@ -227,8 +220,8 @@ namespace mhs::compiler::fluid {
         }
     }
 
-    HydraulicResult solve_hydraulics(std::span<const HydraulicCell> cells,
-        std::span<const HydraulicPort> ports, std::span<const HydraulicPatch> patches)
+    HydraulicResult solve_hydraulics(std::span<const HydraulicCell> cells, std::span<const HydraulicPort> ports,
+        std::span<const HydraulicPatch> patches)
     {
         const int n = index(cells.size());
         index(cells.size() + ports.size());
@@ -457,9 +450,8 @@ namespace mhs::compiler::fluid {
                 outer(energy, derivative, V / (cell.width[a] * cell.width[a]));
                 int d = a == 0 ? 1 : 0, e = a == 2 ? 1 : 2;
                 auto H = [&](int axis) { return distances[c][2 * axis] + distances[c][2 * axis + 1]; };
-                auto closed = [&](int axis) {
-                    return side(c, 2 * axis).faces.empty() && side(c, 2 * axis + 1).faces.empty();
-                };
+                auto closed
+                    = [&](int axis) { return side(c, 2 * axis).faces.empty() && side(c, 2 * axis + 1).faces.empty(); };
                 if (closed(d) && closed(e)) {
                     integrate(energy, normal[0], normal[1], V / rectangular_permeability(cell.width[d], cell.width[e]));
                     continue;
@@ -468,7 +460,8 @@ namespace mhs::compiler::fluid {
                     std::swap(d, e);
                 std::array<double, 3> alpha {};
                 alpha[d] = parabolic_moment(distances[c][2 * d], distances[c][2 * d + 1], cell.width[d]);
-                alpha[e] = screened_moment(distances[c][2 * e], distances[c][2 * e + 1], cell.width[e], H(d) / std::sqrt(10.0));
+                alpha[e] = screened_moment(
+                    distances[c][2 * e], distances[c][2 * e + 1], cell.width[e], H(d) / std::sqrt(10.0));
                 for (int t : {d, e}) {
                     Form difference[2], mean_error[2];
                     for (int s = 0; s < 2; ++s) {

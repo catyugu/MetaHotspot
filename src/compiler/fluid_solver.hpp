@@ -28,6 +28,6 @@ namespace mhs::compiler::fluid {
         std::vector<double> cell_mass;
         std::vector<double> boundary_mass_flux; // outward per input patch
     };
-    HydraulicResult solve_hydraulics(std::span<const HydraulicCell> cells,
-        std::span<const HydraulicPort> ports, std::span<const HydraulicPatch> patches);
+    HydraulicResult solve_hydraulics(std::span<const HydraulicCell> cells, std::span<const HydraulicPort> ports,
+        std::span<const HydraulicPatch> patches);
 }

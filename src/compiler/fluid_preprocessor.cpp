@@ -1,6 +1,6 @@
 #include "compiler/fluid_preprocessor.hpp"
-#include "fluid_solver.hpp"
 #include "core/csr_matrix.hpp"
+#include "fluid_solver.hpp"
 
 #include <type_traits>
 
@@ -33,8 +33,8 @@ namespace mhs::compiler::fluid {
             const auto geometry = mesh.cell(c);
             const auto material = model.cell_material[c];
             const auto p = geometry.center();
-            const double rho = model.material_table[material].rho.eval(
-                {p[0], p[1], p[2], model.reference_temperature, 0});
+            const double rho
+                = model.material_table[material].rho.eval({p[0], p[1], p[2], model.reference_temperature, 0});
             HydraulicCell cell {geometry.size(), {}, initial_viscosity[material], rho};
             for (std::size_t a = 0; a < 3; ++a)
                 for (int s : {-1, 1}) {
