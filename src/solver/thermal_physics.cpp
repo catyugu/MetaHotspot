@@ -14,13 +14,13 @@ namespace mhs::solver {
         double ri = side_thermal_resistance(model.mesh.cell_width(i, axis) / 2, ki);
         double rj = side_thermal_resistance(model.mesh.cell_width(j, axis) / 2, kj);
         const auto& map = model.fluid.global_to_fluid;
-        const auto& film = model.fluid.interface_heat_transfer_factor;
+        const auto& wall = model.fluid.wall_resistance_length;
         if (!map.empty()) {
             const auto fi = map[i], fj = map[j];
             if (fi != core::invalid_id && fj == core::invalid_id)
-                ri = fluid_film_resistance(film[fi], ki);
+                ri = side_thermal_resistance(wall[fi][axis], ki);
             else if (fj != core::invalid_id && fi == core::invalid_id)
-                rj = fluid_film_resistance(film[fj], kj);
+                rj = side_thermal_resistance(wall[fj][axis], kj);
         }
         return {ri, rj};
     }

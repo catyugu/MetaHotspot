@@ -1,6 +1,7 @@
 add_library(mhs_compiler STATIC
     conformal_mesh.cpp
     fluid_preprocessor.cpp
+    fluid_solver.cpp
     geometry_compiler.cpp
     fom_compiler.cpp
     model_functions.cpp

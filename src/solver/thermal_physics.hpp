@@ -50,10 +50,7 @@ namespace mhs::solver {
 
     inline double contact_resistance(double left, double right, double layer) { return left + right + layer; }
 
-    // Fluid bulk-to-wall film resistance, separate from the conductive side law.
-    inline double fluid_film_resistance(double nu_over_d, double k) { return 1.0 / (nu_over_d * k); }
-
-    // Unit-area resistances to the shared face, with a film on the fluid side of a solid-fluid interface.
+    // Unit-area resistances to the shared face, including the local fluid-side wall closure.
     std::pair<double, double> interior_resistances(
         const model::Fom& model, model::CellId i, model::CellId j, std::size_t axis, double ki, double kj);
 

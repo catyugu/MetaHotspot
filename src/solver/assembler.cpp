@@ -40,8 +40,7 @@ namespace mhs::solver {
               build_capacity(model.mesh.cell_count()), core::Vector<double>(model.mesh.cell_count())}
         , diagonal_positions_(operators_.K.rows())
         , conductivity_(operators_.K.rows())
-        , density_(model.fluid.fluid_to_global.size())
-        , specific_heat_(density_.size())
+        , specific_heat_(model.fluid.fluid_to_global.size())
     {
         const auto& A = operators_.K;
         const auto columns = A.col_idx();
@@ -77,16 +76,14 @@ namespace mhs::solver {
             const FieldContext ctx {center[0], center[1], center[2], temperature[row], time};
             const auto& mat = model.material_table[model.cell_material[c]];
             conductivity_[c] = {mat.kx.eval(ctx), mat.ky.eval(ctx), mat.kz.eval(ctx)};
-            const auto volume = geometry.volume();
-            const double rho = mat.rho.eval(ctx), cp = mat.c.eval(ctx);
-            operators_.C.values()[c] = rho * cp * volume;
-            if (!density_.empty()) {
-                const auto fi = model.fluid.global_to_fluid[c];
-                if (fi != mhs::core::invalid_id) {
-                    density_[fi] = rho;
-                    specific_heat_[fi] = cp;
-                }
+            const double cp = mat.c.eval(ctx);
+            const auto fi = model.fluid.global_to_fluid.empty() ? invalid_id : model.fluid.global_to_fluid[c];
+            if (fi != invalid_id) {
+                operators_.C.values()[c] = model.fluid.cell_mass[fi] * cp;
+                specific_heat_[fi] = cp;
             }
+            else
+                operators_.C.values()[c] = mat.rho.eval(ctx) * cp * geometry.volume();
         }
         for (const auto& term : model.source_terms)
             rhs[term.cell] += source_power(model, term, temperature[term.cell], time);
@@ -112,8 +109,7 @@ namespace mhs::solver {
                 values[diagonal_positions_[j]] += g;
                 values[ji] -= g;
                 if ((fi != mhs::core::invalid_id) && (fj != mhs::core::invalid_id)) {
-                    const double mass
-                        = model.fluid.positive_volume_flux[fi][axis] * 0.5 * (density_[fi] + density_[fj]);
+                    const double mass = model.fluid.positive_mass_flux[fi][axis];
                     if (mass != 0.0) {
                         const double enthalpy = mass * specific_heat_[(mass > 0 ? fi : fj)];
                         values[mass > 0 ? diagonal_positions_[i] : ij] += enthalpy;

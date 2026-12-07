@@ -52,32 +52,28 @@ TEST(FluidModuleTest, SolidOnlyModelKeepsFluidDomainEmpty)
 
     EXPECT_TRUE(model.fluid.fluid_to_global.empty());
     EXPECT_TRUE(model.fluid.global_to_fluid.empty());
-    EXPECT_TRUE(model.fluid.positive_volume_flux.empty());
-    EXPECT_TRUE(model.fluid.interface_heat_transfer_factor.empty());
+    EXPECT_TRUE(model.fluid.positive_mass_flux.empty());
+    EXPECT_TRUE(model.fluid.wall_resistance_length.empty());
+    EXPECT_TRUE(model.fluid.cell_mass.empty());
     EXPECT_TRUE(model.fluid.boundary_terms.empty());
 }
 
 TEST(FluidModuleTest, FrozenFluxConservesMassAcrossCellsAndBoundaries)
 {
     const auto model = load_microfluid_case();
-    ASSERT_EQ(model.fluid.positive_volume_flux.size(), model.fluid.fluid_to_global.size());
+    ASSERT_EQ(model.fluid.positive_mass_flux.size(), model.fluid.fluid_to_global.size());
     mhs::core::Vector<double> balance(model.mesh.cell_count(), 0);
-    auto density = [&](mhs::model::CellId cell) {
-        const auto p = model.mesh.cell(cell).center();
-        return model.material_table[model.cell_material[cell]].rho.eval(
-            {p[0], p[1], p[2], model.reference_temperature, 0});
-    };
     bool nonzero = false;
     for (std::size_t i = 0; i < model.fluid.fluid_to_global.size(); ++i) {
         const auto cell = model.fluid.fluid_to_global[i];
         for (std::size_t axis = 0; axis < 3; ++axis) {
-            const auto flux = model.fluid.positive_volume_flux[i][axis];
+            const auto flux = model.fluid.positive_mass_flux[i][axis];
             const auto neighbor = model.mesh.neighbor(cell, axis, 1);
             if (neighbor == mhs::core::invalid_id || model.fluid.global_to_fluid[neighbor] == mhs::core::invalid_id) {
                 EXPECT_DOUBLE_EQ(flux, 0);
                 continue;
             }
-            const double mass = flux * (density(cell) + density(neighbor)) / 2;
+            const double mass = flux;
             nonzero = nonzero || std::abs(mass) > 1e-20;
             balance[cell] += mass;
             balance[neighbor] -= mass;
@@ -103,7 +99,7 @@ TEST(FluidModuleTest, FrozenFluxConservesMassAcrossCellsAndBoundaries)
     const auto normal = mhs::solver::assemble_thermal(transport, state, 0);
     auto scaled = transport;
     constexpr double factor = 1e-20;
-    for (auto& flux : scaled.fluid.positive_volume_flux)
+    for (auto& flux : scaled.fluid.positive_mass_flux)
         for (auto& q : flux)
             q *= factor;
     for (auto& term : scaled.fluid.boundary_terms)

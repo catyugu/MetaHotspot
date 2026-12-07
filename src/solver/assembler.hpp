@@ -27,7 +27,7 @@ namespace mhs::solver {
         Operators operators_;
         mhs::core::Vector<mhs::core::SparseIndex> diagonal_positions_;
         mhs::core::Vector<mhs::model::Vec3> conductivity_;
-        mhs::core::Vector<double> density_, specific_heat_;
+        mhs::core::Vector<double> specific_heat_;
     };
 
     class ProjectAssembler {

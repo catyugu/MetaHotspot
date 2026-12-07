@@ -18,13 +18,16 @@ namespace mhs::model {
         mhs::core::Vector<CellId> fluid_to_global;
         mhs::core::Vector<FluidCellId> global_to_fluid;
 
-        // Frozen volume flux along X+, Y+, Z+ for each fluid cell.
+        // Frozen conservative mass flux (kg/s) along X+, Y+, Z+.
         // A missing fluid neighbor carries zero flux.
-        mhs::core::Vector<Vec3> positive_volume_flux;
+        mhs::core::Vector<Vec3> positive_mass_flux;
 
-        // Nu / hydraulic_diameter for each fluid cell. The thermal assembly
-        // evaluates h = factor * k_fluid at the current temperature.
-        mhs::core::Vector<double> interface_heat_transfer_factor;
+        // Fluid mass (kg) at the incompressible reference density.
+        mhs::core::Vector<double> cell_mass;
+
+        // Wall-normal resistance length (m) per axis; divide by the local
+        // fluid conductivity to obtain the unit-area thermal resistance.
+        mhs::core::Vector<Vec3> wall_resistance_length;
 
         // Frozen transport contributions from exterior facets.
         mhs::core::Vector<FluidBoundaryTerm> boundary_terms;
