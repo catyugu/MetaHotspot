@@ -62,9 +62,7 @@ TEST(FluidModuleTest, FrozenFluxConservesMassAcrossCellsAndBoundaries)
     const auto model = load_microfluid_case();
     ASSERT_EQ(model.fluid.positive_face_flux.size(), model.fluid.density.size());
     mhs::core::Vector<double> balance(model.mesh.cell_count(), 0);
-    auto density = [&](mhs::model::CellId cell) {
-        return model.fluid.density[model.fluid.global_to_fluid[cell]];
-    };
+    auto density = [&](mhs::model::CellId cell) { return model.fluid.density[model.fluid.global_to_fluid[cell]]; };
     auto boundary_mass = [&](const mhs::model::FluidBoundaryFlux& face) {
         return face.volume_flux * density(model.mesh.exterior_facets[face.facet].owner);
     };
@@ -243,8 +241,7 @@ TEST(FluidModuleTest, PressureReversalUsesActualInflowTemperature)
         if (term.volume_flux < 0)
             EXPECT_DOUBLE_EQ(term.inflow_temperature, 300);
     EXPECT_EQ(
-        std::ranges::count_if(reverse.fluid.boundary_fluxes, [](const auto& term) { return term.volume_flux < 0; }),
-        1);
+        std::ranges::count_if(reverse.fluid.boundary_fluxes, [](const auto& term) { return term.volume_flux < 0; }), 1);
     auto verify_reverse = [&](const mhs::model::Fom& model, double temperature) {
         const auto inc = mhs::solver::assemble_thermal(model, mhs::core::Vector<double> {300}, 0);
         const double diagonal = inc.K.coeff(0, 0);

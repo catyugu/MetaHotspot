@@ -70,9 +70,8 @@ namespace mhs::solver {
         };
         const auto& mesh = model.mesh;
         const auto& fluid = model.fluid;
-        auto fluid_index = [&](CellId c) {
-            return fluid.global_to_fluid.empty() ? invalid_id : fluid.global_to_fluid[c];
-        };
+        auto fluid_index
+            = [&](CellId c) { return fluid.global_to_fluid.empty() ? invalid_id : fluid.global_to_fluid[c]; };
         for (std::size_t c = 0; c < mesh.cell_count(); ++c) {
             const auto row = static_cast<SparseIndex>(c);
             const auto geometry = mesh.cell(c);
