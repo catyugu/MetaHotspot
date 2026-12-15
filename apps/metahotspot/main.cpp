@@ -9,6 +9,7 @@
 #include <array>
 #include <iostream>
 #include <string>
+#include <utility>
 
 int main(int argc, char* argv[])
 {
@@ -42,8 +43,10 @@ int main(int argc, char* argv[])
         MHS_LOG_INFO("Loaded {} volumes, {} materials, {} boundaries", definition.model.volumes.size(),
             definition.model.materials.size(), definition.model.thermal_boundaries.size());
 
-        const auto asset
-            = std::make_shared<const mhs::model::Fom>(mhs::compiler::compile_fom(definition.model, definition.mesh));
+        auto compiled = mhs::compiler::compile_fom(definition.model, definition.mesh);
+        if (definition.material_maps)
+            mhs::app::pta::apply_material_map(compiled, *definition.material_maps);
+        const auto asset = std::make_shared<const mhs::model::Fom>(std::move(compiled));
         const auto project = mhs::compiler::compile_project({{{{}, asset, {}, {}}}, {}});
         const auto& model = *asset;
 

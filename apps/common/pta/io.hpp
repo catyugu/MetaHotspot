@@ -1,10 +1,12 @@
 #pragma once
 
 #include "core/vector.hpp"
+#include "material_map.hpp"
 #include "model/fom_definition.hpp"
 #include "solver/solver.hpp"
 
 #include <array>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -14,6 +16,7 @@ namespace mhs::app::pta {
         mhs::solver::Study study;
         mhs::model::FomDefinition model;
         mhs::model::MeshSpec mesh;
+        std::optional<MaterialMapInput> material_maps;
     };
 
     Input read_xml(const std::string& xml_path);

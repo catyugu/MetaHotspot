@@ -1,6 +1,7 @@
 add_library(mhs_pta_io OBJECT
     definition.cpp
     io.cpp
+    material_map.cpp
 )
 target_link_libraries(mhs_pta_io
     PUBLIC mhs::model mhs::solver

@@ -3,6 +3,7 @@
 #include "xml.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -172,6 +173,44 @@ namespace mhs::app::pta {
         if (val == "Mil")
             return LengthUnit::Mil;
         throw std::runtime_error("unknown LengthUnit: '" + val + "'");
+    }
+
+    static int parse_int(const std::string& value)
+    {
+        int result = 0;
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
+        if (parsed.ec != std::errc() || parsed.ptr != value.data() + value.size())
+            throw std::invalid_argument("invalid integer field: " + value);
+        return result;
+    }
+
+    // The root <MaterialMaps> node is optional and carries complete
+    // rdleq.materialmap.v1 documents for the imported layers that reference it.
+    static std::optional<MaterialMapInput> read_material_maps(const XMLElement& structure)
+    {
+        const XMLElement* maps_elem = child_by_local_name(&structure, "MaterialMaps");
+        if (!maps_elem)
+            return std::nullopt;
+
+        MaterialMapInput input;
+        std::unordered_set<std::string> ids;
+        for (const XMLElement* entry = maps_elem->FirstChildElement("MaterialMapEntry"); entry;
+            entry = entry->NextSiblingElement("MaterialMapEntry")) {
+            const std::string id = get_text(child_by_local_name(entry, "Id"));
+            if (id.empty())
+                throw std::runtime_error("MaterialMapEntry requires a non-empty Id");
+            if (!ids.insert(id).second)
+                throw std::runtime_error("duplicate MaterialMap Id: " + id);
+            const XMLElement* content = child_by_local_name(entry, "Content");
+            if (!content)
+                throw std::runtime_error("MaterialMapEntry '" + id + "' is missing Content");
+            auto map = read_material_map(get_text(content));
+            map.id = id;
+            input.maps.push_back(std::move(map));
+        }
+        if (input.maps.empty())
+            return std::nullopt;
+        return input;
     }
 
     ModelInput read_model(const tinyxml2::XMLElement& structure, bool extraction)
@@ -403,6 +442,7 @@ namespace mhs::app::pta {
         }
 
         // Layers -> Blocks -> Rects
+        def.material_maps = read_material_maps(*root);
         if (const XMLElement* layers_elem = root->FirstChildElement("Layers")) {
             for (const XMLElement* layer_elem = layers_elem->FirstChildElement("Layer"); layer_elem;
                 layer_elem = layer_elem->NextSiblingElement("Layer")) {
@@ -416,6 +456,22 @@ namespace mhs::app::pta {
                 }
                 if (const XMLElement* yoff = layer_elem->FirstChildElement("YOffsetExpression")) {
                     layer.y_offset = get_text(yoff);
+                }
+                if (const XMLElement* flag = layer_elem->FirstChildElement("IsMaterialMapLayer")) {
+                    const std::string value = get_text(flag);
+                    if (value != "true" && value != "false")
+                        throw std::runtime_error("IsMaterialMapLayer must be true or false");
+                    if (value == "true") {
+                        if (extraction)
+                            throw std::runtime_error("MaterialMap layers require the FVM backend");
+                        MaterialMapLayerRef reference;
+                        reference.id = get_text(layer_elem->FirstChildElement("MaterialMapId"));
+                        if (reference.id.empty())
+                            throw std::runtime_error("MaterialMap layer requires a non-empty MaterialMapId");
+                        if (const XMLElement* index = layer_elem->FirstChildElement("MaterialMapLayerIndex"))
+                            reference.index = parse_int(get_text(index));
+                        layer.material_map = std::move(reference);
+                    }
                 }
 
                 // Blocks within this layer
@@ -619,7 +675,7 @@ namespace mhs::app::pta {
 
         def.model.default_thermal_boundary = std::move(default_thermal_boundary);
         normalize(def, extraction);
-        return {std::move(def.model), std::move(def.mesh)};
+        return {std::move(def.model), std::move(def.mesh), std::move(def.material_maps)};
     }
 
     static mhs::solver::StudyType parse_study_type(const std::string& val)
@@ -662,7 +718,7 @@ namespace mhs::app::pta {
 
         auto input = read_model(*root);
         study.initial_temperature = input.model.reference_temperature;
-        return {study, std::move(input.model), std::move(input.mesh)};
+        return {study, std::move(input.model), std::move(input.mesh), std::move(input.material_maps)};
     }
 
     namespace {

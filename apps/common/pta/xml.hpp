@@ -1,8 +1,10 @@
 #pragma once
 
+#include "material_map.hpp"
 #include "model/fom_definition.hpp"
 #include <tinyxml2.h>
 
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -60,6 +62,7 @@ namespace mhs::app::pta {
     struct ModelInput {
         mhs::model::FomDefinition model;
         mhs::model::MeshSpec mesh;
+        std::optional<MaterialMapInput> material_maps;
     };
 
     // Parse and normalize the physical model from an already loaded Structure.

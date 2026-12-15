@@ -282,6 +282,13 @@ namespace mhs::app::pta {
         return parsed.ec == std::errc {} && parsed.ptr == text.data() + text.size() && value == 0;
     }
 
+    // Map bounds reach PTA as decimal XML text; both sides derive from the
+    // same values, so only decimal round-trip noise is tolerated.
+    static bool same_coordinate(double a, double b)
+    {
+        return std::abs(a - b) <= 1e-9 * std::max({1.0, std::abs(a), std::abs(b)});
+    }
+
     void normalize(Definition& pta, bool extraction)
     {
         normalize_pta_expressions(pta);
@@ -306,35 +313,95 @@ namespace mhs::app::pta {
         double z = 0;
         for (std::size_t l = pta.layers.size(); l-- > 0;) {
             const auto& layer = pta.layers[l];
+            // Imported layers enter compilation with a zero-property placeholder;
+            // the MaterialMap transform replaces every cell after the mesh exists.
+            const MaterialMap* map = nullptr;
+            std::size_t map_entry = 0;
+            std::size_t map_index = 0;
+            std::optional<mhs::model::MaterialId> map_material;
+            if (layer.material_map) {
+                if (!pta.material_maps)
+                    throw std::invalid_argument("MaterialMap layer references Id '" + layer.material_map->id
+                        + "' but the file has no <MaterialMaps> content");
+                const auto& maps = pta.material_maps->maps;
+                const auto found = std::find_if(maps.begin(), maps.end(),
+                    [&](const MaterialMap& candidate) { return candidate.id == layer.material_map->id; });
+                if (found == maps.end())
+                    throw std::invalid_argument("unknown MaterialMap Id: " + layer.material_map->id);
+                if (layer.material_map->index < 0)
+                    throw std::invalid_argument("MaterialMap layer requires a non-negative MaterialMapLayerIndex");
+                map_index = static_cast<std::size_t>(layer.material_map->index);
+                if (map_index >= found->layers.size())
+                    throw std::out_of_range(
+                        "MaterialMap layer index out of range for Id '" + layer.material_map->id + "'");
+                if (layer.blocks.size() != 1)
+                    throw std::invalid_argument("MaterialMap layer must contain exactly one block");
+                map = &*found;
+                map_entry = static_cast<std::size_t>(found - maps.begin());
+                map_material = static_cast<mhs::model::MaterialId>(out.materials.size());
+                out.materials.push_back(
+                    {"<materialmap:" + layer.material_map->id + ":" + std::to_string(map_index) + ">",
+                        mhs::model::MaterialSpec {}});
+            }
+            const double layer_x = eval(layer.x_offset), layer_y = eval(layer.y_offset);
             for (const auto& b : layer.blocks) {
-                auto mat = std::find_if(
-                    out.materials.begin(), out.materials.end(), [&](const auto& m) { return m.name == b.material; });
-                if (mat == out.materials.end())
-                    throw std::invalid_argument("unknown material: " + b.material);
                 mhs::model::VolumeSpec v;
-                v.material = static_cast<mhs::model::MaterialId>(mat - out.materials.begin());
-                if (!extraction) {
-                    v.source = static_cast<mhs::model::SourceId>(out.sources.size());
-                    out.sources.push_back({b.name, b.volumetric_heat_source});
+                if (map_material) {
+                    v.material = *map_material;
                 }
-                else if (!b.heat_source_id.empty()) {
-                    const auto source = std::find_if(pta.heat_sources.begin(), pta.heat_sources.end(),
-                        [&](const auto& entry) { return entry.id == b.heat_source_id; });
-                    if (source == pta.heat_sources.end())
+                else {
+                    auto mat = std::find_if(out.materials.begin(), out.materials.end(),
+                        [&](const auto& m) { return m.name == b.material; });
+                    if (mat == out.materials.end())
+                        throw std::invalid_argument("unknown material: " + b.material);
+                    v.material = static_cast<mhs::model::MaterialId>(mat - out.materials.begin());
+                }
+                if (!map_material) {
+                    if (!extraction) {
+                        v.source = static_cast<mhs::model::SourceId>(out.sources.size());
+                        out.sources.push_back({b.name, b.volumetric_heat_source});
+                    }
+                    else if (!b.heat_source_id.empty()) {
+                        const auto source = std::find_if(pta.heat_sources.begin(), pta.heat_sources.end(),
+                            [&](const auto& entry) { return entry.id == b.heat_source_id; });
+                        if (source == pta.heat_sources.end())
+                            throw std::invalid_argument(
+                                "unknown HeatSourceId in block " + b.name + ": " + b.heat_source_id);
+                        v.source = static_cast<mhs::model::SourceId>(source - pta.heat_sources.begin());
+                    }
+                    else if (!literal_zero(b.volumetric_heat_source)) {
                         throw std::invalid_argument(
-                            "unknown HeatSourceId in block " + b.name + ": " + b.heat_source_id);
-                    v.source = static_cast<mhs::model::SourceId>(source - pta.heat_sources.begin());
+                            "block " + b.name + " has a legacy heat source without HeatSourceId");
+                    }
                 }
-                else if (!literal_zero(b.volumetric_heat_source)) {
-                    throw std::invalid_argument("block " + b.name + " has a legacy heat source without HeatSourceId");
-                }
-                const double x = eval(layer.x_offset) + eval(b.x_offset), y = eval(layer.y_offset) + eval(b.y_offset);
+                const double x = layer_x + eval(b.x_offset), y = layer_y + eval(b.y_offset);
                 const double top = z + ((l == 0 && b.thickness) ? eval(*b.thickness) : thickness[l]);
                 for (const auto& op : b.geometry) {
                     const auto& r = op.rect;
                     double x0 = x + eval(r.x), y0 = y + eval(r.y), x1 = x0 + eval(r.width), y1 = y0 + eval(r.height);
                     v.geometry.push_back({op.operation, {std::min(x0, x1), std::min(y0, y1), z},
                         {std::max(x0, x1), std::max(y0, y1), top}});
+                }
+                if (map) {
+                    if (!literal_zero(b.volumetric_heat_source))
+                        throw std::invalid_argument("MaterialMap layer must not define a volumetric heat source");
+                    if (v.geometry.size() != 1 || v.geometry.front().operation != mhs::model::GeometryOperation::Add)
+                        throw std::invalid_argument("MaterialMap layer must define exactly one positive rectangle");
+                    const auto& box = v.geometry.front();
+                    // rdleq.materialmap.v1 always measures its grid in millimetres,
+                    // independent of the PTA file's length unit.
+                    constexpr double map_scale = 1e-3;
+                    const double x0 = layer_x + map->x_bounds[0] * map_scale;
+                    const double x1 = layer_x + map->x_bounds[1] * map_scale;
+                    const double y0 = layer_y + map->y_bounds[0] * map_scale;
+                    const double y1 = layer_y + map->y_bounds[1] * map_scale;
+                    if (!same_coordinate(box.min[0], x0) || !same_coordinate(box.max[0], x1)
+                        || !same_coordinate(box.min[1], y0) || !same_coordinate(box.max[1], y1))
+                        throw std::invalid_argument(
+                            "MaterialMap layer rectangle does not match the MaterialMap grid bounds");
+                    pta.material_maps->placements.push_back({*map_material, map_entry, map_index,
+                        {box.min[0], box.min[1]},
+                        {(x1 - x0) / static_cast<double>(map->columns), (y1 - y0) / static_cast<double>(map->rows)}});
                 }
                 out.volumes.push_back(std::move(v));
             }

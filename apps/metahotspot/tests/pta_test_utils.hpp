@@ -31,9 +31,18 @@ namespace test_pta {
     inline Model compile_fom(mhs::app::pta::Definition d)
     {
         mhs::app::pta::normalize(d);
-        return compile_fom(d.model, d.mesh);
+        Model m = compile_fom(d.model, d.mesh);
+        if (d.material_maps)
+            mhs::app::pta::apply_material_map(m, *d.material_maps);
+        return m;
     }
-    inline Model compile_fom(const mhs::app::pta::Input& input) { return compile_fom(input.model, input.mesh); }
+    inline Model compile_fom(const mhs::app::pta::Input& input)
+    {
+        Model m = compile_fom(input.model, input.mesh);
+        if (input.material_maps)
+            mhs::app::pta::apply_material_map(m, *input.material_maps);
+        return m;
+    }
     inline auto interpolate_cell_to_node(const Model& m, std::span<const double> t, double time)
     {
         return mhs::app::postprocess::interpolate_cell_to_node(m, t, time);

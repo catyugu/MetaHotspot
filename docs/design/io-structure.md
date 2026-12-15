@@ -16,6 +16,8 @@
 
 PTA 的 XML、LengthUnit、Layer、Block、Rect、FaceKey、几何变量及表达式形式参数规则全部位于应用共享的 `apps/common/pta`。`definition.hpp/.cpp` 负责定义与规范化（含几何求值），`io.hpp/.cpp` 负责 XML 读取和结果写回；`xml.hpp` 仅为需要直接操作 XML 的应用实现提供内部入口。`pta::normalize` 使用独立的算术求值器解析几何表达式，将层厚度/偏移/矩形展开成绝对三维 SI box，解析材料名，换算边界、网格和探针坐标，并完成 PTA 的 `x→T/t` 重写。随后才调用 `compiler::compile_fom`。
 
+PTA 的 MaterialMap 导入内容也只由应用层处理。根元素下的 `<MaterialMaps>/<MaterialMapEntry>/<Content>` 是紧凑的 `rdleq.materialmap.v1` JSON，由 `material_map.cpp` 解析；`normalize` 校验导入层引用的 `<MaterialMapId>`、`<MaterialMapLayerIndex>` 及其矩形与 `grid.bounds_mm` 一致，为每个导入层登记占位材料和放置信息（网格原点与单元尺寸），且不生成体热源。`compiler::compile_fom` 完成后，`apply_material_map` 按单元中心查表，把占位材料替换为按五元组去重的常量材料，因此 `Fom`、`FomDefinition` 和编译器契约都不增加 MaterialMap 字段。仅 FVM 后端支持导入层；EROM 提取在读取阶段拒绝 `IsMaterialMapLayer` 层。
+
 CLI 兼容 PTA 时保留从 XML 的 `Results/Mesh` 或 `GeneratedMesh` 读取网格坐标轴的行为。读取与单位换算属于应用层，转换后通过独立的 `MeshSpec` 传入编译器。
 
 PTA `VolumetricHeatSource` 使用 W/m³；引用裸函数名时，适配器转换为 `function(t)`。PTA 的周期分段常数函数 Interval 为每段时长，周期为 Interval × Values.Count。

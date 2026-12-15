@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/vector.hpp"
+#include "material_map.hpp"
 #include "model/fom_definition.hpp"
 
 #include <optional>
@@ -46,6 +47,7 @@ namespace mhs::app::pta {
         std::string thickness;
         std::string x_offset;
         std::string y_offset;
+        std::optional<MaterialMapLayerRef> material_map;
         mhs::core::Vector<BlockSpec> blocks;
     };
 
@@ -74,6 +76,8 @@ namespace mhs::app::pta {
         mhs::core::Vector<LayerSpec> layers;
         mhs::core::Vector<PointProbeSpec> point_probes;
         mhs::core::Vector<HeatSourceSpec> heat_sources;
+        // Optional imported MaterialMap content and the placements normalize derives from it.
+        std::optional<MaterialMapInput> material_maps;
     };
 
     std::string rewrite_formal_argument(const std::string& expression, std::string_view replacement);
