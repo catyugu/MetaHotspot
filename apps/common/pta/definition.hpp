@@ -6,7 +6,6 @@
 
 #include <optional>
 #include <string>
-#include <string_view>
 
 namespace mhs::app::pta {
 
@@ -80,7 +79,6 @@ namespace mhs::app::pta {
         std::optional<MaterialMapInput> material_maps;
     };
 
-    std::string rewrite_formal_argument(const std::string& expression, std::string_view replacement);
     void normalize(Definition& input, bool extraction = false);
 
 } // namespace mhs::app::pta

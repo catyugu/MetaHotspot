@@ -184,7 +184,7 @@
                     <SelectedPMLType />
                     <TerminalVoltage>0</TerminalVoltage>
                     <ThicknessExpression>10</ThicknessExpression>
-                    <VolumetricHeatSource>test_gaussian(x)/(x*0.01+1)</VolumetricHeatSource>
+                    <VolumetricHeatSource>test_gaussian(t)/(t*0.01+1)</VolumetricHeatSource>
                     <XOffsetExpression>0</XOffsetExpression>
                     <YOffsetExpression>40</YOffsetExpression>
                     <ZOffsetExpression>0</ZOffsetExpression>
