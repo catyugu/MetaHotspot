@@ -2256,7 +2256,7 @@
             </Values>
         </a:anyType>
         <a:anyType i:type="Result0DTransient">
-            <PhysicsName>温度</PhysicsName>
+            <Name>温度</Name>
             <PointName>观察点 1</PointName>
             <TimeUnit>S</TimeUnit>
             <Times>
@@ -2468,7 +2468,7 @@
             </Values>
         </a:anyType>
         <a:anyType i:type="Result0DTransient">
-            <PhysicsName>温度</PhysicsName>
+            <Name>温度</Name>
             <PointName>观察点 2</PointName>
             <TimeUnit>S</TimeUnit>
             <Times>

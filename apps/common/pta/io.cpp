@@ -791,7 +791,7 @@ namespace mhs::app::pta {
                     array->InsertEndChild(value);
                 }
             }
-            ensure(any_type, "PhysicsName")->SetText("温度");
+            ensure(any_type, "Name")->SetText("温度");
             ensure(any_type, "UnitName")->SetText("K");
         }
         auto* values_elem = ensure(any_type, "Values");
@@ -833,7 +833,7 @@ namespace mhs::app::pta {
                 // The downstream front-end reader matches this label verbatim,
                 // so it is a fixed value of the output contract, not a
                 // localizable string. Do not translate it.
-                XMLElement* physics = doc.NewElement("PhysicsName");
+                XMLElement* physics = doc.NewElement("Name");
                 physics->SetText("温度");
                 target->InsertEndChild(physics);
                 XMLElement* point_name = doc.NewElement("PointName");
