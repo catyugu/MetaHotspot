@@ -1,41 +1,64 @@
-# 二阶六面体热应力演示
+# C++20 三维热应力演示
 
-在本目录运行 `python demo.py`（NumPy、SciPy）。用 ParaView 打开生成的
-`package.vtu`，选 Displacement 做 Warp By Vector，按 Temperature 或
-Stress 的分量着色。坐标为未变形位置，单位为 m、°C、Pa。示例用合成的
-顶点温度和材料表展示基板与裸片的热失配，数值仅供演示。
+在本目录独立构建。只需 C++20 标准库，OpenMP 可选。主库无需配置或链接。
 
-## 替换输入
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel
+export OMP_NUM_THREADS=4
+./build/examples
+./build/examples package cooling
+./build/scale plate 32
+sh benchmark/run.sh ./build/scale
+```
 
-调用 `solve(axes, temperature, materials, prescribe)`，再把结果展开传给
-`write_vtu(path, *result)`。
+Visual Studio 多配置构建使用 `build/Release/examples.exe` 和
+`build/Release/scale.exe`，PowerShell 中用 `$env:OMP_NUM_THREADS=4`。
+也可直接在本目录编译，串行时去掉 `-fopenmp`。
 
-- axes 是三条严格递增的 x、y、z 顶点坐标轴，可非均匀。
-  temperature[i,j,k] 是该顶点的温度。若数据来自主库控制体温度，
-  调用前需先重建顶点场。此目录没有接入 PTA 或热求解器。
-- materials 是各维长度减一的 object 数组，每格一个材料对象，空格用 None。
-  接触处共享位移，假设完全粘结。仅支持共形网格。
-- prescribe(xyz) 接收所有二阶节点坐标，返回同形浮点数组，
-  NaN 表示自由分量，其余为给定位移。未约束表面零牵引。
-  每个独立实体都需消除刚体运动。示例采用三点六分量约束。
-- Material 的温度表至少两行，严格递增，覆盖参考温度及实际温度。
-  常数可重复两行。每行给出全局坐标系下对称正定的 6×6 刚度
-  （21 个独立系数）及 6 分量瞬时热膨胀系数（1/K）。
-  顺序为 xx, yy, zz, yz, xz, xy。应变和膨胀系数的剪切项均为工程量，
-  应力剪切项为物理量。局部材料需先转到全局轴。
-  各向同性时填入法向块 λ + 2μδᵢⱼ、剪切对角 μ、其余零，
-  其中 μ = E / (2(1+ν))，λ = 2μν / (1−2ν)，膨胀向量为 (α,α,α,0,0,0)。
-  表间对刚度和瞬时膨胀系数逐项线性插值。也可传入自定义函数，
-  对一维温度数组返回每点刚度和相对参考态的总热应变。
+```sh
+g++ -std=c++20 -O3 -fopenmp thermo.cpp vtu.cpp examples/main.cpp -o demo
+g++ -std=c++20 -O3 -fopenmp thermo.cpp benchmark/scale.cpp -o scale
+```
 
-## 离散与输出
+## 算例
 
-三维小应变准静态单向耦合。每格用八个角点的三线性形函数直接插值到
-3×3×3 高斯点和全部 27 个输出节点。先插值温度，再求 C(T)，
-对瞬时膨胀系数的分段线性函数从材料参考温度到 T 精确积分得到 εth。
-以二次张量积位移形函数组装 ∫ BᵀCB 和 ∫ BᵀCεth，消元后稀疏直接求解。
+[examples/main.cpp](examples/main.cpp) 默认运行全部算例，也可指定一个或多个名字。
+输出到当前目录的同名 VTU，重复执行会覆盖。几何和材料为合成数据。
 
-应力由每个单元自身的位移梯度在 27 个节点计算 σ = C(T)(Bu − εth)，
-以行优先的 9 分量对称张量输出。应力是位移导出量，无独立应力自由度。
-VTU 为每个单元单独写点，保留界面应力跳变，按连通性筛选时各单元独立。
-约束点和尖角附近峰值对网格敏感。此实现存储全部单元矩阵，适用于小规模演示。
+| 名称 | 设置与观察量 |
+|---|---|
+| free | 非均匀网格，各向同性，25 → 100 °C，三点约束。解析位移为 195×10⁻⁶ 倍坐标，解析应力为零 |
+| fixed | 全节点固定，温变各向异性，分段积分跨越 60 °C，均匀应力为 −C(100) εth |
+| cooling | 125 → 15 °C，自由收缩。刚度所有耦合项和六个热膨胀分量非零 |
+| shear | 参考温度下固定底面，顶面沿 x 平移 2 µm，侧面自由 |
+| laminate | 温度沿厚度和面内变化的双层悬臂板，左端固支 |
+| package | 非均匀厚度基板、局部立方晶体裸片、外围空单元，局部热点，三点约束 |
+
+在 ParaView 中用 Displacement 做 Warp By Vector，按 Temperature 或 Stress
+的分量着色。位置和位移为 m，温度为 °C，应力为 Pa。VTU 的 Hex27
+按单元独立写点，保留应力跳变。求解时相邻实体单元仍共享位移节点。
+应力是单元内位移梯度导出的九分量对称张量，约束点和尖角附近峰值对网格敏感。
+
+## 输入与离散
+
+见 [thermo.hpp](thermo.hpp) 和 [examples/models.hpp](examples/models.hpp)。
+Model 使用三条严格递增的共形笛卡尔坐标轴。temperature 按顶点存储，
+region 按单元存储，均为 x 最快，随后 y、z。region 用材料下标，−1 留空。
+输入要求已知顶点温度，未连接 PTA 或主库控制体温度重建。
+prescribed 在每个二阶节点返回三个位移分量，NaN 表示自由。
+未约束表面零牵引。调用方需消除每个独立实体的刚体模式。
+
+每种材料给出参考温度和至少两个严格递增的采样温度，覆盖参考温度及实际温度。
+每行给出全局轴下完整对称正定 6×6 刚度（21 个独立参数）和六分量瞬时
+热膨胀系数（1/K）。顺序为 xx, yy, zz, yz, xz, xy。应变及膨胀系数用工程剪切，
+应力用物理剪切。局部材料需预先旋转到全局坐标。刚度和膨胀系数逐项分段线性插值。
+各向同性示例从 E、ν 生成刚度，温变表插值对象为刚度。
+
+三维小应变准静态单向耦合。八角点 Q1 温度直接插值至 27 个高斯点和
+27 个 Q2 输出节点。先插值温度，再取 C(T)，逐段精确积分 α 从参考温度到
+当前温度得到 εth。积分点缓存带权刚度，计算 BᵀC(Bu) 和 BᵀCεth。
+预置给定位移后只在自由分量上用对角预条件 PCG 求解。
+返回前重算真实残差。节点应力按所在材料重新求值 C(T)(Bu−εth)。
+
+[规模实验与限制](benchmark/README.md)
