@@ -1,4 +1,5 @@
 #include "thermo.hpp"
+#include "boomer.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -286,6 +287,150 @@ struct System {
     }
 };
 
+// P is trilinear interpolation restricted to free displacement components.
+// Assemble P^T K P elementwise so even prescribed Q2 midpoints are respected.
+struct Auxiliary {
+    const System& sys;
+    detail::Boomer amg;
+    struct Entry {
+        int corner;
+        double weight;
+    };
+    struct Link {
+        int fine, coarse;
+        double weight;
+    };
+    vector<Link> transfer;
+    Field work;
+    vector<double> load, correction;
+
+    static int vertex(int a) { return 2 * (a % 2) + 6 * (a / 2 % 2) + 18 * (a / 4); }
+
+    explicit Auxiliary(const System& s) : sys(s), work(s.rhs.size()) {
+        vector<int> ids(s.rhs.size(), -1);
+        int count = 0;
+        for (const auto& e : s.result.elements)
+            for (int a = 0; a < 8; ++a) {
+                int i = e.nodes[vertex(a)];
+                if (ids[i] < 0 && s.diagonal[i] != Vec{})
+                    ids[i] = count++;
+            }
+        if (!count)
+            return;
+        load.resize(3 * count);
+        correction.resize(load.size());
+        amg.begin(3 * count);
+
+        transfer.reserve(10 * s.rhs.size());
+        vector<bool> seen(s.rhs.size());
+        array<vector<Entry>, 27> weights;
+        for (int i = 0; i < 27; ++i)
+            for (int a = 0; a < 8; ++a) {
+                double w = 1;
+                for (int j = 0; j < 3; ++j) {
+                    double x = 0.5 * digit(i)[j];
+                    w *= ((a >> j) & 1) ? x : 1 - x;
+                }
+                if (w)
+                    weights[i].push_back({a, w});
+            }
+        for (size_t k = 0; k < s.data.size(); ++k) {
+            const auto& nodes = s.result.elements[k].nodes;
+            for (int i = 0; i < 27; ++i) {
+                if (seen[nodes[i]])
+                    continue;
+                seen[nodes[i]] = true;
+                for (auto [a, w] : weights[i]) {
+                    int v = nodes[vertex(a)];
+                    if (ids[v] >= 0)
+                        for (int j = 0; j < 3; ++j)
+                            if (s.diagonal[v][j] && s.diagonal[nodes[i]][j])
+                                transfer.push_back({3 * nodes[i] + j, 3 * ids[v] + j, w});
+                }
+            }
+            assemble(k, ids, weights);
+        }
+        amg.setup();
+    }
+
+    void assemble(size_t k, const vector<int>& ids, const array<vector<Entry>, 27>& weights) {
+        const auto& cell = sys.data[k];
+        const auto& nodes = sys.result.elements[k].nodes;
+        int local[8], indices[24], n = 0;
+        for (int a = 0; a < 8; ++a) {
+            int v = ids[nodes[vertex(a)]];
+            local[a] = v < 0 ? -1 : n;
+            if (v >= 0)
+                for (int j = 0; j < 3; ++j)
+                    indices[n++] = 3 * v + j;
+        }
+        if (!n)
+            return;
+        double K[24 * 24]{};
+        constexpr int component[3][3] = {{0, 5, 4}, {5, 1, 3}, {4, 3, 2}};
+        for (int q = 0; q < 27; ++q) {
+            double B[24][6]{};
+            for (int i = 0; i < 27; ++i) {
+                const auto& g = sys.rule[q].gradient[i];
+                for (auto [a, w] : weights[i]) {
+                    if (local[a] < 0)
+                        continue;
+                    for (int j = 0; j < 3; ++j) {
+                        if (!sys.diagonal[nodes[i]][j] || !sys.diagonal[nodes[vertex(a)]][j])
+                            continue;
+                        for (int d = 0; d < 3; ++d)
+                            B[local[a] + j][component[j][d]] += w * g[d] * cell.inv[d];
+                    }
+                }
+            }
+            for (int i = 0; i < n; ++i)
+                for (int j = 0; j < 6; ++j) {
+                    double v = 0;
+                    for (int d = 0; d < 6; ++d)
+                        v += B[i][d] * cell.weighted[q][d][j];
+                    for (int l = 0; l < n; ++l)
+                        K[n * i + l] += v * B[l][j];
+                }
+        }
+        // Preserve xyz ordering for hypre at partially constrained corners.
+        for (int a = 0; a < 8; ++a)
+            if (local[a] >= 0)
+                for (int j = 0; j < 3; ++j)
+                    if (!sys.diagonal[nodes[vertex(a)]][j]) {
+                        int i = local[a] + j;
+                        K[n * i + i] = 1;
+                    }
+        amg.add(n, indices, K);
+    }
+
+    void apply(const Field& r, Field& z) {
+        auto smooth = [&](double omega) {
+            sys.apply(z, work);
+            for (size_t i = 0; i < z.size(); ++i)
+                for (int j = 0; j < 3; ++j)
+                    if (double d = sys.diagonal[i][j])
+                        z[i][j] += omega * (r[i][j] - work[i][j]) / d;
+        };
+        for (size_t i = 0; i < z.size(); ++i)
+            for (int j = 0; j < 3; ++j) {
+                double d = sys.diagonal[i][j];
+                z[i][j] = d ? 0.26 * r[i][j] / d : 0;
+            }
+        smooth(1.05);
+        if (!load.empty()) {
+            sys.apply(z, work);
+            fill(load.begin(), load.end(), 0);
+            for (auto [i, a, w] : transfer)
+                load[a] += w * (r[i / 3][i % 3] - work[i / 3][i % 3]);
+            amg.apply(load.data(), correction.data());
+            for (auto [i, a, w] : transfer)
+                z[i / 3][i % 3] += w * correction[a];
+        }
+        smooth(1.05);
+        smooth(0.26);
+    }
+};
+
 double dot(const Field& a, const Field& b) {
     double sum = 0;
     for (size_t i = 0; i < a.size(); ++i)
@@ -301,6 +446,7 @@ Result solve(const Model& model, double tolerance, int limit) {
     sys.setup(model);
     auto& result = sys.result;
     auto& u = result.displacement;
+    Auxiliary aux(sys);
     auto ready = Clock::now();
     result.setup_seconds = chrono::duration<double>(ready-start).count();
     Field r(u.size()), p(u.size()), ap(u.size()), z(u.size());
@@ -315,12 +461,9 @@ Result solve(const Model& model, double tolerance, int limit) {
     if (!isfinite(initial)) throw runtime_error("Invalid initial residual");
     while (norm > tolerance*initial) {
         if (++result.iterations > limit) throw runtime_error("PCG iteration limit exceeded");
-        for (size_t i = 0; i < u.size(); ++i)
-            for (int j = 0; j < 3; ++j) {
-                double d = sys.diagonal[i][j];
-                z[i][j] = d ? r[i][j]/d : 0;
-            }
+        aux.apply(r, z);
         double rho = dot(r,z);
+        if (!(rho > 0)) throw runtime_error("PCG preconditioner is not positive definite");
         double beta = previous ? rho/previous : 0;
         for (size_t i = 0; i < u.size(); ++i)
             for (int j = 0; j < 3; ++j) p[i][j] = z[i][j]+beta*p[i][j];

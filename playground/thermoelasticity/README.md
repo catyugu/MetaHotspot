@@ -1,6 +1,6 @@
 # C++20 三维热应力演示
 
-在本目录独立构建。只需 C++20 标准库，OpenMP 可选。主库无需配置或链接。
+在本目录独立构建。需要 CMake 3.20+、C 和 C++20 编译器。仓库内的 CPM 首次配置时下载并校验 hypre 2.32.0，静态链接，无需 MPI。外层 Q2 算子可选 OpenMP。主库无需配置或链接。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -14,12 +14,7 @@ sh benchmark/run.sh ./build/scale
 
 Visual Studio 多配置构建使用 `build/Release/examples.exe` 和
 `build/Release/scale.exe`，PowerShell 中用 `$env:OMP_NUM_THREADS=4`。
-也可直接在本目录编译，串行时去掉 `-fopenmp`。
-
-```sh
-g++ -std=c++20 -O3 -fopenmp thermo.cpp vtu.cpp examples/main.cpp -o demo
-g++ -std=c++20 -O3 -fopenmp thermo.cpp benchmark/scale.cpp -o scale
-```
+离线构建时在配置命令后追加 `-DCPM_hypre_SOURCE=/path/to/hypre-2.32.0`，路径指向包含 `src/CMakeLists.txt` 的解压目录。
 
 ## 算例
 
@@ -58,7 +53,12 @@ prescribed 在每个二阶节点返回三个位移分量，NaN 表示自由。
 三维小应变准静态单向耦合。八角点 Q1 温度直接插值至 27 个高斯点和
 27 个 Q2 输出节点。先插值温度，再取 C(T)，逐段精确积分 α 从参考温度到
 当前温度得到 εth。积分点缓存带权刚度，计算 BᵀC(Bu) 和 BᵀCεth。
-预置给定位移后只在自由分量上用对角预条件 PCG 求解。
+预置给定位移后只在自由分量上用矩阵自由 Q2 PCG 求解。Q1 辅助空间使用同一网格的角点，
+三线性延拓 P 在受约束分量上置零，逐单元组装 PᵀKP。每次预处理先以 0.26、1.05
+做两步加权 Jacobi 平滑，将残差通过 Pᵀ 限制到角点。用一个零初值 BoomerAMG V 循环
+求校正，延拓后按相反顺序平滑。没有自由角点时仅做平滑。
+hypre 使用三个交错位移分量，按未知量做 HMIS 粗化，强连接阈值 0.75，
+Extended+i 插值每行至多 4 项，每层一次对称混合 Gauss-Seidel，最粗层高斯消元。
 返回前重算真实残差。节点应力按所在材料重新求值 C(T)(Bu−εth)。
 
 [规模实验与限制](benchmark/README.md)
