@@ -1,7 +1,11 @@
 # 网格加密与线程扩展
 
-在上级目录执行 `sh benchmark/run.sh ./build/scale`。每档独立进程，
-标准输出为 CSV。单次运行示例为 `OMP_NUM_THREADS=4 ./build/scale cube 16`。
+在上级目录执行 `python benchmark/run.py > results.csv`。脚本只依赖 Python 3 标准库，
+默认运行项目目录下的 `build/scale`（Windows 为 `build/Release/scale.exe`）。
+其他构建目录可显式指定，例如 `python benchmark/run.py ./out/scale`。
+每档独立进程，失败即停止。标准输出为 CSV。
+常规工况沿用 `OMP_NUM_THREADS`（默认 4），最后依次以 1、2、4、8 线程运行 cube 12。
+单次运行示例为 `OMP_NUM_THREADS=4 ./build/scale cube 16`。
 Windows 可逐档运行 `build/Release/scale.exe plate 32`。n 必须是正偶数，
 保证界面与网格对齐。大网格需先估算可用内存。
 

@@ -9,7 +9,7 @@ export OMP_NUM_THREADS=4
 ./build/examples
 ./build/examples package cooling
 ./build/scale plate 32
-sh benchmark/run.sh ./build/scale
+python benchmark/run.py
 ```
 
 Visual Studio 多配置构建使用 `build/Release/examples.exe` 和
