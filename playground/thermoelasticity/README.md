@@ -7,8 +7,8 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release --parallel
 export OMP_NUM_THREADS=4
 ./build/examples
-./build/examples package cooling
-./build/scale plate 32
+./build/examples package
+./build/scale plate 2
 python benchmark/run.py
 ```
 
@@ -21,14 +21,14 @@ Visual Studio 多配置构建使用 `build/Release/examples.exe` 和
 [examples/main.cpp](examples/main.cpp) 默认运行全部算例，也可指定一个或多个名字。
 输出到当前目录的同名 VTU，重复执行会覆盖。几何和材料为合成数据。
 
-| 名称     | 设置与观察量                                                                          |
-| -------- | ------------------------------------------------------------------------------------- |
-| free     | 非均匀网格，各向同性，25 → 100 °C，三点约束。解析位移为 195×10⁻⁶ 倍坐标，解析应力为零 |
-| fixed    | 全节点固定，温变各向异性，分段积分跨越 60 °C，均匀应力为 −C(100) εth                  |
-| cooling  | 125 → 15 °C，自由收缩。刚度所有耦合项和六个热膨胀分量非零                             |
-| shear    | 参考温度下固定底面，顶面沿 x 平移 2 µm，侧面自由                                      |
-| laminate | 温度沿厚度和面内变化的双层悬臂板，左端固支                                            |
-| package  | 非均匀厚度基板、局部立方晶体裸片、外围空单元，局部热点，三点约束                      |
+两例都以 25 °C 为参考温度，底面三个角点分别约束 xyz、yz、z，其他表面自由。
+输出的翘曲为底面 Q2 节点竖向位移扣除最小二乘平面后的峰谷差（µm）。
+演示使用每毫米 2 个面内单元，每层一个厚度单元。
+
+- plate 为 8 × 6 mm 铝硅双层板，各厚 0.5 mm，均匀升到 100 °C。
+- package 自下而上为温变各向异性基板、等效底填层、硅、导热界面层和铜盖。
+  居中尺寸依次为 14×12×0.60、10×8×0.08、8×6×0.35、6×4×0.06、12×10×0.50 mm。
+  层间重叠处完全粘结，铜盖外伸部分悬空。给定偏心高斯热点，峰值 110 °C。
 
 在 ParaView 中用 Displacement 做 Warp By Vector，按 Temperature 或 Stress
 的分量着色。位置和位移为 m，温度为 °C，应力为 Pa。VTU 的 Hex27

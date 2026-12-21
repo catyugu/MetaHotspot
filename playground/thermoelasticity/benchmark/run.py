@@ -24,16 +24,10 @@ def main():
         subprocess.run([str(scale), case, str(n)], env=env, check=True)
 
     print("case,n,thread_limit,cells,free_dofs,iterations,relative_residual,"
-          "setup_s,solve_s,peak_MiB,dz_um", flush=True)
-    for n in (4, 8, 12, 16, 24, 32, 36):
-        run("cube", n)
-    for n in (8, 16, 24, 32, 48, 64, 96):
-        run("plate", n)
-    for n in (16, 32, 64):
-        run("stack", n)
-    for threads in (1, 2, 4, 8):
-        env["OMP_NUM_THREADS"] = str(threads)
-        run("cube", 12)
+          "setup_s,solve_s,peak_MiB,warpage_um", flush=True)
+    for case in ("plate", "package"):
+        for n in (1, 2, 3):
+            run(case, n)
 
 
 if __name__ == "__main__":
