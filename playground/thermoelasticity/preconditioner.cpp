@@ -115,11 +115,11 @@ namespace thermo::detail {
                     throw runtime_error("Invalid Neumann factor");
                 // Block inverse iteration on the shifted pencil. Normalize in the shifted
                 // energy metric, discarding directions annihilated by the overlap operator.
-                int p = min(m, 16);
+                int p = min(m, 10);
                 mt19937 rng(seed);
                 normal_distribution<double> normal;
                 Dense X = Dense::NullaryExpr(m, p, [&]() { return normal(rng); });
-                for (int step = 0; step < 5; ++step) {
+                for (int step = 0; step < 2; ++step) {
                     Dense rhs = Dense::Zero(n, p);
                     rhs.topRows(m) = B * X;
                     Dense Y = inverse.solve(rhs);
@@ -138,7 +138,7 @@ namespace thermo::detail {
                 if (eig.info() != Eigen::Success)
                     throw runtime_error("GenEO Ritz projection failed");
                 // Ritz values here are reciprocals of the GenEO eigenvalues.
-                int keep = min(12, int((eig.eigenvalues().array() > 4.).count()));
+                int keep = min(8, int((eig.eigenvalues().array() > 4.).count()));
                 modes = weight.asDiagonal() * X * eig.eigenvectors().rightCols(keep)
                     * eig.eigenvalues().tail(keep).cwiseSqrt().cwiseInverse().asDiagonal();
             }
@@ -155,7 +155,7 @@ namespace thermo::detail {
             vector<int> count(n), owners(n), visits(mesh.cells.size());
             map<Index, int> keys;
             // A common stride in all directions with one shared cell per cut.
-            constexpr int stride = 4;
+            constexpr int stride = 3;
             Index end {};
             for (auto x : mesh.cells)
                 for (int j = 0; j < 3; ++j)
