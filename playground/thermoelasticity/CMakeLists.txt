@@ -8,7 +8,7 @@ CPMAddPackage(
     URL "https://codeload.github.com/hypre-space/hypre/tar.gz/refs/tags/v2.32.0"
     URL_HASH SHA256=2277b6f01de4a7d0b01cfe12615255d9640eaa02268565a7ce1a769beab25fa1
     SOURCE_SUBDIR src
-    OPTIONS "HYPRE_WITH_MPI OFF" "HYPRE_WITH_OPENMP OFF" "HYPRE_ENABLE_SHARED OFF"
+    OPTIONS "HYPRE_ENABLE_SINGLE ON" "HYPRE_WITH_MPI OFF" "HYPRE_WITH_OPENMP OFF" "HYPRE_ENABLE_SHARED OFF"
 )
 
 add_library(thermo STATIC thermo.cpp vtu.cpp)

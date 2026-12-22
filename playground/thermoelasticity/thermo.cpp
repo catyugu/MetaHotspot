@@ -120,50 +120,92 @@ namespace thermo {
             return h;
         }
 
-        Voigt multiply(const Matrix& c, const Voigt& v)
-        {
-            Voigt s {};
-            for (int i = 0; i < 6; ++i)
-                for (int j = 0; j < 6; ++j)
-                    s[i] += c[i][j] * v[j];
-            return s;
-        }
+        template <class Scalar> struct Kernel {
+            using Vec = array<Scalar, 3>;
+            using Voigt = array<Scalar, 6>;
+            using Matrix = array<Voigt, 6>;
+            using Local = array<Vec, 27>;
+            using Field = vector<Vec>;
+            static Voigt multiply(const Matrix& c, const Voigt& v)
+            {
+                Voigt s {};
+                for (int i = 0; i < 6; ++i)
+                    for (int j = 0; j < 6; ++j)
+                        s[i] += c[i][j] * v[j];
+                return s;
+            }
 
-        // Form all nine derivatives on the reference cell before scaling columns.
-        Voigt strain(const Local& u, const Local& g, Vec inv)
-        {
-            array<Vec, 3> du {};
-            for (int a = 0; a < 27; ++a)
-                for (int i = 0; i < 3; ++i)
+            // Form all nine derivatives on the reference cell before scaling columns.
+            static Voigt strain(const Local& u, const Local& g, Vec inv)
+            {
+                array<Vec, 3> du {};
+                for (int a = 0; a < 27; ++a)
+                    for (int i = 0; i < 3; ++i)
+                        for (int j = 0; j < 3; ++j)
+                            du[i][j] += u[a][i] * g[a][j];
+                for (auto& row : du)
                     for (int j = 0; j < 3; ++j)
-                        du[i][j] += u[a][i] * g[a][j];
-            for (auto& row : du)
-                for (int j = 0; j < 3; ++j)
-                    row[j] *= inv[j];
-            return {du[0][0], du[1][1], du[2][2], du[1][2] + du[2][1], du[0][2] + du[2][0], du[0][1] + du[1][0]};
-        }
+                        row[j] *= inv[j];
+                return {du[0][0], du[1][1], du[2][2], du[1][2] + du[2][1], du[0][2] + du[2][0], du[0][1] + du[1][0]};
+            }
 
-        void scatter_stress(Local& f, const Local& g, Voigt s, Vec inv)
-        {
-            const auto [xx, yy, zz, yz, xz, xy] = s;
-            array<Vec, 3> rows {{{xx, xy, xz}, {xy, yy, yz}, {xz, yz, zz}}};
-            for (auto& row : rows)
-                for (int j = 0; j < 3; ++j)
-                    row[j] *= inv[j];
-            for (int a = 0; a < 27; ++a)
-                for (int i = 0; i < 3; ++i)
-                    f[a][i] += rows[i][0] * g[a][0] + rows[i][1] * g[a][1] + rows[i][2] * g[a][2];
-        }
+            static void scatter_stress(Local& f, const Local& g, Voigt s, Vec inv)
+            {
+                const auto [xx, yy, zz, yz, xz, xy] = s;
+                array<Vec, 3> rows {{{xx, xy, xz}, {xy, yy, yz}, {xz, yz, zz}}};
+                for (auto& row : rows)
+                    for (int j = 0; j < 3; ++j)
+                        row[j] *= inv[j];
+                for (int a = 0; a < 27; ++a)
+                    for (int i = 0; i < 3; ++i)
+                        f[a][i] += rows[i][0] * g[a][0] + rows[i][1] * g[a][1] + rows[i][2] * g[a][2];
+            }
 
-        struct Cell {
-            Vec inv;
-            array<Matrix, 27> weighted;
+            struct Cell {
+                Vec inv;
+                array<Matrix, 27> weighted;
+            };
+
+            vector<Cell> data;
+            Field diagonal;
+            array<Local, 27> gradients;
+            void apply(const Result& result, const array<vector<int>, 8>& colors, const Field& u, Field& out) const
+            {
+                fill(out.begin(), out.end(), Vec {});
+                // Same-color cells have disjoint Q2 nodes, so scatter needs no atomics.
+#ifdef _OPENMP
+#pragma omp parallel if (data.size() >= 256)
+#endif
+                {
+                    for (const auto& group : colors) {
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                        for (int l = 0; l < int(group.size()); ++l) {
+                            int k = group[l];
+                            const auto& cell = data[k];
+                            const auto& nodes = result.elements[k].nodes;
+                            Local local, f {};
+                            for (int a = 0; a < 27; ++a)
+                                local[a] = u[nodes[a]];
+                            for (int q = 0; q < 27; ++q) {
+                                const auto& g = gradients[q];
+                                auto s = multiply(cell.weighted[q], strain(local, g, cell.inv));
+                                scatter_stress(f, g, s, cell.inv);
+                            }
+                            for (int a = 0; a < 27; ++a)
+                                for (int j = 0; j < 3; ++j)
+                                    out[nodes[a]][j] += f[a][j];
+                        }
+                    }
+                }
+            }
         };
 
-        struct System {
+        struct System : Kernel<double> {
             Result result;
-            Field rhs, diagonal;
-            vector<Cell> data;
+            Field rhs;
+
             array<vector<int>, 8> colors;
             const array<Basis, 27> rule = basis(true);
 
@@ -223,6 +265,8 @@ namespace thermo {
                         }
                 if (result.elements.empty())
                     throw invalid_argument("Empty mesh");
+                for (int q = 0; q < 27; ++q)
+                    gradients[q] = rule[q].gradient;
                 data.resize(result.elements.size());
                 rhs.resize(result.points.size());
                 diagonal.resize(rhs.size());
@@ -281,66 +325,49 @@ namespace thermo {
                         rhs[e.nodes[a]][j] += load[a][j];
             }
 
-            void apply(const Field& u, Field& out) const
-            {
-                fill(out.begin(), out.end(), Vec {});
-                // Same-color cells have disjoint Q2 nodes, so scatter needs no atomics.
-#ifdef _OPENMP
-#pragma omp parallel if (data.size() >= 256)
-#endif
-                {
-                    for (const auto& group : colors) {
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-                        for (int l = 0; l < int(group.size()); ++l) {
-                            int k = group[l];
-                            const auto& cell = data[k];
-                            const auto& nodes = result.elements[k].nodes;
-                            Local local, f {};
-                            for (int a = 0; a < 27; ++a)
-                                local[a] = u[nodes[a]];
-                            for (int q = 0; q < 27; ++q) {
-                                const auto& g = rule[q].gradient;
-                                auto s = multiply(cell.weighted[q], strain(local, g, cell.inv));
-                                scatter_stress(f, g, s, cell.inv);
-                            }
-                            for (int a = 0; a < 27; ++a)
-                                for (int j = 0; j < 3; ++j)
-                                    out[nodes[a]][j] += f[a][j];
-                        }
-                    }
-                }
-            }
+            void apply(const Field& u, Field& out) const { Kernel<double>::apply(result, colors, u, out); }
         };
-
         // P is trilinear interpolation restricted to free displacement components.
         // Assemble P^T K P elementwise so even prescribed Q2 midpoints are respected.
-        struct Auxiliary {
+        struct Auxiliary : Kernel<float> {
             const System& sys;
             detail::Boomer amg;
             struct Entry {
                 int corner;
-                double weight;
+                float weight;
             };
             struct Link {
                 int fine, coarse;
-                double weight;
+                float weight;
             };
             vector<Link> transfer;
-            Field work;
-            vector<double> load, correction;
+            Field work, r, z;
+            vector<float> load, correction;
 
             static int vertex(int a) { return 2 * (a % 2) + 6 * (a / 2 % 2) + 18 * (a / 4); }
 
-            explicit Auxiliary(const System& s) : sys(s), work(s.rhs.size())
+            explicit Auxiliary(const System& s) : sys(s), work(s.rhs.size()), r(work.size()), z(work.size())
             {
+                // Round the assembled coefficients once, keeping geometry and material sampling identical.
+                diagonal.resize(work.size());
+                for (size_t i = 0; i < work.size(); ++i)
+                    std::copy_n(s.diagonal[i].begin(), 3, diagonal[i].begin());
+                for (int q = 0; q < 27; ++q)
+                    for (int i = 0; i < 27; ++i)
+                        std::copy_n(s.gradients[q][i].begin(), 3, gradients[q][i].begin());
+                data.resize(s.data.size());
+                for (size_t k = 0; k < data.size(); ++k) {
+                    std::copy_n(s.data[k].inv.begin(), 3, data[k].inv.begin());
+                    for (int q = 0; q < 27; ++q)
+                        for (int j = 0; j < 6; ++j)
+                            std::copy_n(s.data[k].weighted[q][j].begin(), 6, data[k].weighted[q][j].begin());
+                }
                 vector<int> ids(s.rhs.size(), -1);
                 int count = 0;
                 for (const auto& e : s.result.elements)
                     for (int a = 0; a < 8; ++a) {
                         int i = e.nodes[vertex(a)];
-                        if (ids[i] < 0 && s.diagonal[i] != Vec {})
+                        if (ids[i] < 0 && diagonal[i] != Vec {})
                             ids[i] = count++;
                     }
                 if (!count)
@@ -354,9 +381,9 @@ namespace thermo {
                 array<vector<Entry>, 27> weights;
                 for (int i = 0; i < 27; ++i)
                     for (int a = 0; a < 8; ++a) {
-                        double w = 1;
+                        float w = 1;
                         for (int j = 0; j < 3; ++j) {
-                            double x = 0.5 * digit(i)[j];
+                            float x = 0.5 * digit(i)[j];
                             w *= ((a >> j) & 1) ? x : 1 - x;
                         }
                         if (w)
@@ -372,7 +399,7 @@ namespace thermo {
                             int v = nodes[vertex(a)];
                             if (ids[v] >= 0)
                                 for (int j = 0; j < 3; ++j)
-                                    if (s.diagonal[v][j] && s.diagonal[nodes[i]][j])
+                                    if (diagonal[v][j] && diagonal[nodes[i]][j])
                                         transfer.push_back({3 * nodes[i] + j, 3 * ids[v] + j, w});
                         }
                     }
@@ -383,7 +410,7 @@ namespace thermo {
 
             void assemble(size_t k, const vector<int>& ids, const array<vector<Entry>, 27>& weights)
             {
-                const auto& cell = sys.data[k];
+                const auto& cell = data[k];
                 const auto& nodes = sys.result.elements[k].nodes;
                 int local[8], indices[24], n = 0;
                 for (int a = 0; a < 8; ++a) {
@@ -395,17 +422,17 @@ namespace thermo {
                 }
                 if (!n)
                     return;
-                double K[24 * 24] {};
+                float K[24 * 24] {};
                 constexpr int component[3][3] = {{0, 5, 4}, {5, 1, 3}, {4, 3, 2}};
                 for (int q = 0; q < 27; ++q) {
-                    double B[24][6] {};
+                    float B[24][6] {};
                     for (int i = 0; i < 27; ++i) {
-                        const auto& g = sys.rule[q].gradient[i];
+                        const auto& g = gradients[q][i];
                         for (auto [a, w] : weights[i]) {
                             if (local[a] < 0)
                                 continue;
                             for (int j = 0; j < 3; ++j) {
-                                if (!sys.diagonal[nodes[i]][j] || !sys.diagonal[nodes[vertex(a)]][j])
+                                if (!diagonal[nodes[i]][j] || !diagonal[nodes[vertex(a)]][j])
                                     continue;
                                 for (int d = 0; d < 3; ++d)
                                     B[local[a] + j][component[j][d]] += w * g[d] * cell.inv[d];
@@ -414,7 +441,7 @@ namespace thermo {
                     }
                     for (int i = 0; i < n; ++i)
                         for (int j = 0; j < 6; ++j) {
-                            double v = 0;
+                            float v = 0;
                             for (int d = 0; d < 6; ++d)
                                 v += B[i][d] * cell.weighted[q][d][j];
                             for (int l = 0; l < n; ++l)
@@ -425,30 +452,32 @@ namespace thermo {
                 for (int a = 0; a < 8; ++a)
                     if (local[a] >= 0)
                         for (int j = 0; j < 3; ++j)
-                            if (!sys.diagonal[nodes[vertex(a)]][j]) {
+                            if (!diagonal[nodes[vertex(a)]][j]) {
                                 int i = local[a] + j;
                                 K[n * i + i] = 1;
                             }
                 amg.add(n, indices, K);
             }
 
-            void apply(const Field& r, Field& z)
+            void apply(const Kernel<double>::Field& input, Kernel<double>::Field& output)
             {
-                auto smooth = [&](double omega) {
-                    sys.apply(z, work);
+                for (size_t i = 0; i < r.size(); ++i)
+                    std::copy_n(input[i].begin(), 3, r[i].begin());
+                auto smooth = [&](float omega) {
+                    Kernel<float>::apply(sys.result, sys.colors, z, work);
                     for (size_t i = 0; i < z.size(); ++i)
                         for (int j = 0; j < 3; ++j)
-                            if (double d = sys.diagonal[i][j])
+                            if (float d = diagonal[i][j])
                                 z[i][j] += omega * (r[i][j] - work[i][j]) / d;
                 };
                 for (size_t i = 0; i < z.size(); ++i)
                     for (int j = 0; j < 3; ++j) {
-                        double d = sys.diagonal[i][j];
-                        z[i][j] = d ? 0.26 * r[i][j] / d : 0;
+                        float d = diagonal[i][j];
+                        z[i][j] = d ? 0.26f * r[i][j] / d : 0;
                     }
-                smooth(1.05);
+                smooth(1.05f);
                 if (!load.empty()) {
-                    sys.apply(z, work);
+                    Kernel<float>::apply(sys.result, sys.colors, z, work);
                     fill(load.begin(), load.end(), 0);
                     for (auto [i, a, w] : transfer)
                         load[a] += w * (r[i / 3][i % 3] - work[i / 3][i % 3]);
@@ -456,8 +485,10 @@ namespace thermo {
                     for (auto [i, a, w] : transfer)
                         z[i / 3][i % 3] += w * correction[a];
                 }
-                smooth(1.05);
-                smooth(0.26);
+                smooth(1.05f);
+                smooth(0.26f);
+                for (size_t i = 0; i < z.size(); ++i)
+                    std::copy_n(z[i].begin(), 3, output[i].begin());
             }
         };
 
@@ -541,11 +572,11 @@ namespace thermo {
         array<Voigt, 27> s;
         for (int a = 0; a < 27; ++a) {
             double t = r.temperature[e.nodes[a]];
-            auto v = strain(u, nodal[a].gradient, {1 / h[0], 1 / h[1], 1 / h[2]});
+            auto v = Kernel<double>::strain(u, nodal[a].gradient, {1 / h[0], 1 / h[1], 1 / h[2]});
             auto th = mat.thermal_strain(t);
             for (int j = 0; j < 6; ++j)
                 v[j] -= th[j];
-            s[a] = multiply(mat.stiffness(t), v);
+            s[a] = Kernel<double>::multiply(mat.stiffness(t), v);
         }
         return s;
     }

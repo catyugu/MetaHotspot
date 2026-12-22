@@ -71,7 +71,7 @@ namespace thermo::detail {
             check(HYPRE_IJMatrixInitialize(matrix));
         }
 
-        void add(int n, const int* indices, const double* values)
+        void add(int n, const int* indices, const float* values)
         {
             int widths[24], columns[24 * 24];
             for (int i = 0; i < n; ++i) {
@@ -105,7 +105,7 @@ namespace thermo::detail {
             check(HYPRE_BoomerAMGSetup(solver, A, b, x));
         }
 
-        void apply(const double* load, double* correction)
+        void apply(const float* load, float* correction)
         {
             int n = static_cast<int>(rows.size());
             check(HYPRE_IJVectorSetValues(rhs, n, rows.data(), load));

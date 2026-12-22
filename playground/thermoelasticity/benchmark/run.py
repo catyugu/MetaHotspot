@@ -25,9 +25,9 @@ def main():
 
     print("case,n,thread_limit,cells,free_dofs,iterations,relative_residual,"
           "setup_s,solve_s,peak_MiB,warpage_um", flush=True)
-    for case in ("plate", "package"):
-        for n in (1, 2, 3):
-            run(case, n)
+    run("plate", 13)
+    for n in (6, 9, 12):
+        run("package", n)
 
 
 if __name__ == "__main__":
