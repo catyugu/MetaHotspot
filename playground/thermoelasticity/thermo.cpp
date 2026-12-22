@@ -1,5 +1,5 @@
 #include "thermo.hpp"
-#include "boomer.hpp"
+#include "preconditioner.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -120,12 +120,7 @@ namespace thermo {
             return h;
         }
 
-        template <class Scalar> struct Kernel {
-            using Vec = array<Scalar, 3>;
-            using Voigt = array<Scalar, 6>;
-            using Matrix = array<Voigt, 6>;
-            using Local = array<Vec, 27>;
-            using Field = vector<Vec>;
+        struct Kernel {
             static Voigt multiply(const Matrix& c, const Voigt& v)
             {
                 Voigt s {};
@@ -167,8 +162,16 @@ namespace thermo {
             };
 
             vector<Cell> data;
-            Field diagonal;
+            detail::FreeMask active;
             array<Local, 27> gradients;
+            void apply_cell(const Cell& cell, const Local& local, Local& f) const
+            {
+                for (int q = 0; q < 27; ++q) {
+                    const auto& g = gradients[q];
+                    auto s = multiply(cell.weighted[q], strain(local, g, cell.inv));
+                    scatter_stress(f, g, s, cell.inv);
+                }
+            }
             void apply(const Result& result, const array<vector<int>, 8>& colors, const Field& u, Field& out) const
             {
                 fill(out.begin(), out.end(), Vec {});
@@ -188,11 +191,7 @@ namespace thermo {
                             Local local, f {};
                             for (int a = 0; a < 27; ++a)
                                 local[a] = u[nodes[a]];
-                            for (int q = 0; q < 27; ++q) {
-                                const auto& g = gradients[q];
-                                auto s = multiply(cell.weighted[q], strain(local, g, cell.inv));
-                                scatter_stress(f, g, s, cell.inv);
-                            }
+                            apply_cell(cell, local, f);
                             for (int a = 0; a < 27; ++a)
                                 for (int j = 0; j < 3; ++j)
                                     out[nodes[a]][j] += f[a][j];
@@ -202,7 +201,7 @@ namespace thermo {
             }
         };
 
-        struct System : Kernel<double> {
+        struct System : Kernel {
             Result result;
             Field rhs;
 
@@ -269,20 +268,20 @@ namespace thermo {
                     gradients[q] = rule[q].gradient;
                 data.resize(result.elements.size());
                 rhs.resize(result.points.size());
-                diagonal.resize(rhs.size());
+                active.resize(rhs.size());
                 for (size_t k = 0; k < data.size(); ++k)
                     assemble(k, model);
                 for (size_t i = 0; i < rhs.size(); ++i) {
                     Vec u = model.prescribed(result.points[i]);
                     for (int j = 0; j < 3; ++j) {
                         if (isnan(u[j])) {
+                            active[i][j] = true;
                             u[j] = 0;
                             ++result.free_dofs;
                         }
                         else {
                             if (!isfinite(u[j]))
                                 throw invalid_argument("Invalid prescribed displacement");
-                            diagonal[i][j] = 0;
                         }
                     }
                     result.displacement.push_back(u);
@@ -311,187 +310,14 @@ namespace thermo {
                             v *= rule[q].weight * h[0] * h[1] * h[2];
                     const auto& g = rule[q].gradient;
                     scatter_stress(load, g, multiply(c, law.thermal_strain(temp)), inv);
-                    constexpr int index[3][3] = {{0, 5, 4}, {5, 1, 3}, {4, 3, 2}};
-                    for (int a = 0; a < 27; ++a) {
-                        Vec d {g[a][0] * inv[0], g[a][1] * inv[1], g[a][2] * inv[2]};
-                        for (int r = 0; r < 3; ++r)
-                            for (int i = 0; i < 3; ++i)
-                                for (int j = 0; j < 3; ++j)
-                                    diagonal[e.nodes[a]][r] += d[i] * c[index[r][i]][index[r][j]] * d[j];
-                    }
                 }
                 for (int a = 0; a < 27; ++a)
                     for (int j = 0; j < 3; ++j)
                         rhs[e.nodes[a]][j] += load[a][j];
             }
 
-            void apply(const Field& u, Field& out) const { Kernel<double>::apply(result, colors, u, out); }
+            void apply(const Field& u, Field& out) const { Kernel::apply(result, colors, u, out); }
         };
-        // P is trilinear interpolation restricted to free displacement components.
-        // Assemble P^T K P elementwise so even prescribed Q2 midpoints are respected.
-        struct Auxiliary : Kernel<float> {
-            const System& sys;
-            detail::Boomer amg;
-            struct Entry {
-                int corner;
-                float weight;
-            };
-            struct Link {
-                int fine, coarse;
-                float weight;
-            };
-            vector<Link> transfer;
-            Field work, r, z;
-            vector<float> load, correction;
-
-            static int vertex(int a) { return 2 * (a % 2) + 6 * (a / 2 % 2) + 18 * (a / 4); }
-
-            explicit Auxiliary(const System& s) : sys(s), work(s.rhs.size()), r(work.size()), z(work.size())
-            {
-                // Round the assembled coefficients once, keeping geometry and material sampling identical.
-                diagonal.resize(work.size());
-                for (size_t i = 0; i < work.size(); ++i)
-                    std::copy_n(s.diagonal[i].begin(), 3, diagonal[i].begin());
-                for (int q = 0; q < 27; ++q)
-                    for (int i = 0; i < 27; ++i)
-                        std::copy_n(s.gradients[q][i].begin(), 3, gradients[q][i].begin());
-                data.resize(s.data.size());
-                for (size_t k = 0; k < data.size(); ++k) {
-                    std::copy_n(s.data[k].inv.begin(), 3, data[k].inv.begin());
-                    for (int q = 0; q < 27; ++q)
-                        for (int j = 0; j < 6; ++j)
-                            std::copy_n(s.data[k].weighted[q][j].begin(), 6, data[k].weighted[q][j].begin());
-                }
-                vector<int> ids(s.rhs.size(), -1);
-                int count = 0;
-                for (const auto& e : s.result.elements)
-                    for (int a = 0; a < 8; ++a) {
-                        int i = e.nodes[vertex(a)];
-                        if (ids[i] < 0 && diagonal[i] != Vec {})
-                            ids[i] = count++;
-                    }
-                if (!count)
-                    return;
-                load.resize(3 * count);
-                correction.resize(load.size());
-                amg.begin(3 * count);
-
-                transfer.reserve(10 * s.rhs.size());
-                vector<bool> seen(s.rhs.size());
-                array<vector<Entry>, 27> weights;
-                for (int i = 0; i < 27; ++i)
-                    for (int a = 0; a < 8; ++a) {
-                        float w = 1;
-                        for (int j = 0; j < 3; ++j) {
-                            float x = 0.5 * digit(i)[j];
-                            w *= ((a >> j) & 1) ? x : 1 - x;
-                        }
-                        if (w)
-                            weights[i].push_back({a, w});
-                    }
-                for (size_t k = 0; k < s.data.size(); ++k) {
-                    const auto& nodes = s.result.elements[k].nodes;
-                    for (int i = 0; i < 27; ++i) {
-                        if (seen[nodes[i]])
-                            continue;
-                        seen[nodes[i]] = true;
-                        for (auto [a, w] : weights[i]) {
-                            int v = nodes[vertex(a)];
-                            if (ids[v] >= 0)
-                                for (int j = 0; j < 3; ++j)
-                                    if (diagonal[v][j] && diagonal[nodes[i]][j])
-                                        transfer.push_back({3 * nodes[i] + j, 3 * ids[v] + j, w});
-                        }
-                    }
-                    assemble(k, ids, weights);
-                }
-                amg.setup();
-            }
-
-            void assemble(size_t k, const vector<int>& ids, const array<vector<Entry>, 27>& weights)
-            {
-                const auto& cell = data[k];
-                const auto& nodes = sys.result.elements[k].nodes;
-                int local[8], indices[24], n = 0;
-                for (int a = 0; a < 8; ++a) {
-                    int v = ids[nodes[vertex(a)]];
-                    local[a] = v < 0 ? -1 : n;
-                    if (v >= 0)
-                        for (int j = 0; j < 3; ++j)
-                            indices[n++] = 3 * v + j;
-                }
-                if (!n)
-                    return;
-                float K[24 * 24] {};
-                constexpr int component[3][3] = {{0, 5, 4}, {5, 1, 3}, {4, 3, 2}};
-                for (int q = 0; q < 27; ++q) {
-                    float B[24][6] {};
-                    for (int i = 0; i < 27; ++i) {
-                        const auto& g = gradients[q][i];
-                        for (auto [a, w] : weights[i]) {
-                            if (local[a] < 0)
-                                continue;
-                            for (int j = 0; j < 3; ++j) {
-                                if (!diagonal[nodes[i]][j] || !diagonal[nodes[vertex(a)]][j])
-                                    continue;
-                                for (int d = 0; d < 3; ++d)
-                                    B[local[a] + j][component[j][d]] += w * g[d] * cell.inv[d];
-                            }
-                        }
-                    }
-                    for (int i = 0; i < n; ++i)
-                        for (int j = 0; j < 6; ++j) {
-                            float v = 0;
-                            for (int d = 0; d < 6; ++d)
-                                v += B[i][d] * cell.weighted[q][d][j];
-                            for (int l = 0; l < n; ++l)
-                                K[n * i + l] += v * B[l][j];
-                        }
-                }
-                // Preserve xyz ordering for hypre at partially constrained corners.
-                for (int a = 0; a < 8; ++a)
-                    if (local[a] >= 0)
-                        for (int j = 0; j < 3; ++j)
-                            if (!diagonal[nodes[vertex(a)]][j]) {
-                                int i = local[a] + j;
-                                K[n * i + i] = 1;
-                            }
-                amg.add(n, indices, K);
-            }
-
-            void apply(const Kernel<double>::Field& input, Kernel<double>::Field& output)
-            {
-                for (size_t i = 0; i < r.size(); ++i)
-                    std::copy_n(input[i].begin(), 3, r[i].begin());
-                auto smooth = [&](float omega) {
-                    Kernel<float>::apply(sys.result, sys.colors, z, work);
-                    for (size_t i = 0; i < z.size(); ++i)
-                        for (int j = 0; j < 3; ++j)
-                            if (float d = diagonal[i][j])
-                                z[i][j] += omega * (r[i][j] - work[i][j]) / d;
-                };
-                for (size_t i = 0; i < z.size(); ++i)
-                    for (int j = 0; j < 3; ++j) {
-                        float d = diagonal[i][j];
-                        z[i][j] = d ? 0.26f * r[i][j] / d : 0;
-                    }
-                smooth(1.05f);
-                if (!load.empty()) {
-                    Kernel<float>::apply(sys.result, sys.colors, z, work);
-                    fill(load.begin(), load.end(), 0);
-                    for (auto [i, a, w] : transfer)
-                        load[a] += w * (r[i / 3][i % 3] - work[i / 3][i % 3]);
-                    amg.apply(load.data(), correction.data());
-                    for (auto [i, a, w] : transfer)
-                        z[i / 3][i % 3] += w * correction[a];
-                }
-                smooth(1.05f);
-                smooth(0.26f);
-                for (size_t i = 0; i < z.size(); ++i)
-                    std::copy_n(z[i].begin(), 3, output[i].begin());
-            }
-        };
-
         double dot(const Field& a, const Field& b)
         {
             double sum = 0;
@@ -511,7 +337,16 @@ namespace thermo {
         sys.setup(model);
         auto& result = sys.result;
         auto& u = result.displacement;
-        Auxiliary aux(sys);
+        detail::Preconditioner geneo(model, result, sys.active, [&](int k, double* values) {
+            const auto& cell = sys.data[k];
+            for (int j = 0; j < 81; ++j) {
+                Local unit {}, col {};
+                unit[j / 3][j % 3] = 1;
+                sys.apply_cell(cell, unit, col);
+                for (int i = 0; i < 81; ++i)
+                    values[81 * j + i] = col[i / 3][i % 3];
+            }
+        });
         auto ready = Clock::now();
         result.setup_seconds = chrono::duration<double>(ready - start).count();
         Field r(u.size()), p(u.size()), ap(u.size()), z(u.size());
@@ -519,7 +354,7 @@ namespace thermo {
             sys.apply(u, ap);
             for (size_t i = 0; i < u.size(); ++i)
                 for (int j = 0; j < 3; ++j)
-                    r[i][j] = sys.diagonal[i][j] ? sys.rhs[i][j] - ap[i][j] : 0;
+                    r[i][j] = sys.active[i][j] ? sys.rhs[i][j] - ap[i][j] : 0;
             return sqrt(dot(r, r));
         };
         double initial = residual(), norm = initial, previous = 0;
@@ -528,7 +363,7 @@ namespace thermo {
         while (norm > tolerance * initial) {
             if (++result.iterations > limit)
                 throw runtime_error("PCG iteration limit exceeded");
-            aux.apply(r, z);
+            geneo.apply(r, z);
             double rho = dot(r, z);
             if (!(rho > 0))
                 throw runtime_error("PCG preconditioner is not positive definite");
@@ -544,7 +379,7 @@ namespace thermo {
             for (size_t i = 0; i < u.size(); ++i)
                 for (int j = 0; j < 3; ++j) {
                     u[i][j] += step * p[i][j];
-                    if (sys.diagonal[i][j])
+                    if (sys.active[i][j])
                         r[i][j] -= step * ap[i][j];
                 }
             previous = rho;
@@ -572,11 +407,11 @@ namespace thermo {
         array<Voigt, 27> s;
         for (int a = 0; a < 27; ++a) {
             double t = r.temperature[e.nodes[a]];
-            auto v = Kernel<double>::strain(u, nodal[a].gradient, {1 / h[0], 1 / h[1], 1 / h[2]});
+            auto v = Kernel::strain(u, nodal[a].gradient, {1 / h[0], 1 / h[1], 1 / h[2]});
             auto th = mat.thermal_strain(t);
             for (int j = 0; j < 6; ++j)
                 v[j] -= th[j];
-            s[a] = Kernel<double>::multiply(mat.stiffness(t), v);
+            s[a] = Kernel::multiply(mat.stiffness(t), v);
         }
         return s;
     }
