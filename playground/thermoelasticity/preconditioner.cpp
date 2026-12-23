@@ -1,303 +1,527 @@
 #include "preconditioner.hpp"
-#include <Eigen/Eigenvalues>
+#include <Eigen/Dense>
 #include <Eigen/Sparse>
 #include <algorithm>
-#include <deque>
-#include <exception>
+#include <cmath>
+#include <functional>
 #include <map>
-#include <random>
 #include <stdexcept>
+#include <vector>
 namespace thermo::detail {
-    using namespace std;
-    namespace {
-        using Sparse = Eigen::SparseMatrix<double>;
-        using Triplet = Eigen::Triplet<double>;
-        using Vector = Eigen::VectorXd;
-        using Dense = Eigen::MatrixXd;
-        using Factor = Eigen::SimplicialLDLT<Sparse>;
-        using Ids = array<int, 81>;
-        struct Mesh {
-            vector<int> components;
-            vector<Ids> ids;
-            vector<Index> cells;
-            vector<Dense> stiffness;
-            Mesh(const Model& model, const Result& result, const FreeMask& active,
-                const function<void(int, double*)>& build)
-            {
-                vector<int> map(3 * active.size(), -1);
-                for (int i = 0; i < int(map.size()); ++i)
-                    if (active[i / 3][i % 3]) {
-                        map[i] = components.size();
-                        components.push_back(i);
-                    }
-                int nx = model.axes[0].size() - 1, ny = model.axes[1].size() - 1;
-                for (int i = 0; i < int(model.region.size()); ++i)
-                    if (model.region[i] >= 0)
-                        cells.push_back({i % nx, i / nx % ny, i / nx / ny});
-                ids.resize(cells.size());
-                stiffness.resize(cells.size());
-#pragma omp parallel for
-                for (int k = 0; k < int(cells.size()); ++k) {
-                    for (int j = 0; j < 81; ++j)
-                        ids[k][j] = map[3 * result.elements[k].nodes[j / 3] + j % 3];
-                    stiffness[k].resize(81, 81);
-                    build(k, stiffness[k].data());
-                }
-            }
-            Sparse assemble(const vector<int>& elems, const vector<int>& map, int n) const
-            {
-                vector<Triplet> t;
-                t.reserve(elems.size() * 6561);
-                for (int k : elems)
-                    for (int j = 0; j < 81; ++j) {
-                        int b = ids[k][j];
-                        if (b < 0 || map[b] < 0)
-                            continue;
-                        for (int i = 0; i < 81; ++i) {
-                            int a = ids[k][i];
-                            if (a >= 0 && map[a] >= 0)
-                                t.emplace_back(map[a], map[b], stiffness[k](i, j));
-                        }
-                    }
-                Sparse A(n, n);
-                A.setFromTriplets(t.begin(), t.end());
-                return A;
-            }
-        };
-        struct Patch {
-            vector<int> cells, dofs;
-            Factor local;
-            Dense modes;
-
-            void setup(const Mesh& mesh, const vector<int>& count, const vector<int>& owners, const vector<int>& visits,
-                int seed, vector<int>& map, vector<int>& inside)
-            {
-
-                vector<int> all, overlap;
-                for (int k : cells) {
-                    if (visits[k] > 1)
-                        overlap.push_back(k);
-                    for (int a : mesh.ids[k])
-                        if (a >= 0 && !inside[a]++)
-                            all.push_back(a);
-                }
-                for (int a : all)
-                    if (inside[a] == count[a]) {
-                        map[a] = dofs.size();
-                        dofs.push_back(a);
-                    }
-                int m = dofs.size();
-                if (!m)
-                    return;
-                // Only functions supported entirely on this patch enter the Dirichlet solve.
-                Sparse A = mesh.assemble(cells, map, m);
-                local.compute(A);
-                if (local.info() != Eigen::Success || local.vectorD().minCoeff() <= 0)
-                    throw runtime_error("Singular patch");
-                if (overlap.empty())
-                    return;
-                Vector weight(m);
-                for (int i = 0; i < m; ++i)
-                    weight[i] = 1. / owners[dofs[i]];
-                // GenEO pencil: Neumann energy against partition-weighted overlap energy.
-                // The latter vanishes on the artificial boundary, so store just its leading block.
-                Sparse B = weight.asDiagonal() * mesh.assemble(overlap, map, m) * weight.asDiagonal();
-                int n = m;
-                for (int a : all)
-                    if (map[a] < 0)
-                        map[a] = n++;
-                Sparse K = mesh.assemble(cells, map, n);
-                Sparse shift(n, n);
-                shift.setIdentity();
-                K += shift * (K.diagonal().maxCoeff() * 1e-10);
-                Factor inverse(K);
-                if (inverse.info() != Eigen::Success || inverse.vectorD().minCoeff() <= 0)
-                    throw runtime_error("Invalid Neumann factor");
-                // Block inverse iteration on the shifted pencil. Normalize in the shifted
-                // energy metric, discarding directions annihilated by the overlap operator.
-                int p = min(m, 10);
-                mt19937 rng(seed);
-                normal_distribution<double> normal;
-                Dense X = Dense::NullaryExpr(m, p, [&]() { return normal(rng); });
-                for (int step = 0; step < 2; ++step) {
-                    Dense rhs = Dense::Zero(n, p);
-                    rhs.topRows(m) = B * X;
-                    Dense Y = inverse.solve(rhs);
-                    Dense gram = Y.transpose() * rhs;
-                    Eigen::SelfAdjointEigenSolver<Dense> eig(gram);
-                    if (eig.info() != Eigen::Success)
-                        throw runtime_error("GenEO orthogonalization failed");
-                    int keep = (eig.eigenvalues().array() > eig.eigenvalues().maxCoeff() * 1e-13).count();
-                    if (!keep)
-                        return;
-                    X = Y.topRows(m) * eig.eigenvectors().rightCols(keep)
-                        * eig.eigenvalues().tail(keep).cwiseSqrt().cwiseInverse().asDiagonal();
-                    p = keep;
-                }
-                Eigen::SelfAdjointEigenSolver<Dense> eig(X.transpose() * (B * X));
-                if (eig.info() != Eigen::Success)
-                    throw runtime_error("GenEO Ritz projection failed");
-                // Ritz values here are reciprocals of the GenEO eigenvalues.
-                int keep = min(8, int((eig.eigenvalues().array() > 4.).count()));
-                modes = weight.asDiagonal() * X * eig.eigenvectors().rightCols(keep)
-                    * eig.eigenvalues().tail(keep).cwiseSqrt().cwiseInverse().asDiagonal();
-            }
-        };
-    } // namespace
+    using Field = std::vector<Vec>;
     struct Preconditioner::Data {
-        vector<int> components;
-        deque<Patch> patches;
-        Sparse Z;
-        Factor coarse;
-        explicit Data(const Mesh& mesh) : components(mesh.components)
+        using Mul = std::function<void(const Field&, Field&, int)>;
+        using V = Eigen::Vector3d;
+        using M = Eigen::Matrix3d;
+        using F = Eigen::Matrix3f;
+        using EV = Eigen::VectorXd;
+        using S = Eigen::SparseMatrix<double>;
+        static constexpr int modes = 6;
+        struct Node {
+            Eigen::Matrix<float, 3, modes> w;
+        };
+        struct Edge {
+            int lo = -1;
+            F L = F::Zero();
+        };
+        struct Pair {
+            int row, hi, dim;
+        };
+        struct Group {
+            Index cell;
+            int off = 0, k = 0;
+            std::vector<int> nodes;
+        };
+        std::vector<F> inv;
+        std::vector<int> order;
+        std::vector<std::array<Edge, 3>> e;
+        std::vector<Node> nodes;
+        std::vector<Group> groups;
+        int nc = 0;
+        Eigen::SimplicialLDLT<S> chol;
+        using R = Eigen::SparseMatrix<double, Eigen::RowMajor>;
+        R fa;
+        S p2;
+        void smooth(const Field& r, Field& z) const
         {
-            int n = components.size();
-            vector<int> count(n), owners(n), visits(mesh.cells.size());
-            map<Index, int> keys;
-            // A common stride in all directions with one shared cell per cut.
-            constexpr int stride = 3;
-            Index end {};
-            for (auto x : mesh.cells)
-                for (int j = 0; j < 3; ++j)
-                    end[j] = max(end[j], x[j]);
-            for (int k = 0; k < int(mesh.cells.size()); ++k) {
-                auto x = mesh.cells[k];
-                for (int a : mesh.ids[k])
-                    if (a >= 0)
-                        ++count[a];
-                Index lo, hi;
-                for (int j = 0; j < 3; ++j) {
-                    hi[j] = min(x[j] / stride, max(0, (end[j] - 1) / stride));
-                    lo[j] = min(hi[j], (x[j] - 1) / stride);
-                }
-                for (int i = lo[0]; i <= hi[0]; ++i)
-                    for (int j = lo[1]; j <= hi[1]; ++j)
-                        for (int l = lo[2]; l <= hi[2]; ++l) {
-                            auto [it, added] = keys.emplace(Index {i, j, l}, patches.size());
-                            if (added)
-                                patches.emplace_back();
-                            patches[it->second].cells.push_back(k);
-                            ++visits[k];
-                        }
+            for (int i : order) {
+                auto t = Eigen::Map<V>(z[i].data());
+                t = Eigen::Map<const V>(r[i].data());
+                for (auto& v : e[i])
+                    if (v.lo >= 0)
+                        t.noalias() -= v.L.cast<double>() * Eigen::Map<const V>(z[v.lo].data());
             }
-            // Count full supports, excluding any patch that cuts a basis function.
-            vector<int> seen(n);
-            for (auto& patch : patches) {
-                for (int k : patch.cells)
-                    for (int a : mesh.ids[k])
-                        if (a >= 0 && ++seen[a] == count[a])
-                            ++owners[a];
-                for (int k : patch.cells)
-                    for (int a : mesh.ids[k])
-                        if (a >= 0)
-                            seen[a] = 0;
+            for (int i : order) {
+                auto t = Eigen::Map<V>(z[i].data());
+                t = inv[i].cast<double>() * t;
             }
-            exception_ptr error;
-#pragma omp parallel
-            {
-                vector<int> localIndex(n, -1), inside(n);
-#pragma omp for schedule(dynamic)
-                for (int i = 0; i < int(patches.size()); ++i) {
-                    auto& patch = patches[i];
-                    try {
-                        patch.setup(mesh, count, owners, visits, i, localIndex, inside);
-                    }
-                    catch (...) {
-#pragma omp critical
-                        {
-                            if (!error)
-                                error = current_exception();
-                        }
-                    }
-                    for (int k : patch.cells)
-                        for (int a : mesh.ids[k])
-                            if (a >= 0) {
-                                localIndex[a] = -1;
-                                inside[a] = 0;
-                            }
-                }
+            for (auto it = order.rbegin(); it != order.rend(); ++it) {
+                int i = *it;
+                for (auto& v : e[i])
+                    if (v.lo >= 0)
+                        Eigen::Map<V>(z[v.lo].data()).noalias()
+                            -= v.L.cast<double>().transpose() * Eigen::Map<const V>(z[i].data());
             }
-            if (error)
-                rethrow_exception(error);
-            vector<Triplet> t;
-            int nc = 0;
-            for (auto& patch : patches) {
-                for (int j = 0; j < patch.modes.cols(); ++j) {
-                    for (int i = 0; i < int(patch.dofs.size()); ++i)
-                        t.emplace_back(patch.dofs[i], nc, patch.modes(i, j));
-                    ++nc;
-                }
-                patch.modes.resize(0, 0);
-            }
-            Z.resize(n, nc);
-            Z.setFromTriplets(t.begin(), t.end());
-            if (!nc)
-                return;
-            t.clear();
-            // Accumulate the lower triangle of Z^T K Z element by element.
-            Eigen::SparseMatrix<double, Eigen::RowMajor> rows = Z;
-            map<pair<int, int>, double> entries;
-            for (int k = 0; k < int(mesh.cells.size()); ++k) {
-                vector<int> cols;
-                for (int a : mesh.ids[k])
-                    if (a >= 0)
-                        for (decltype(rows)::InnerIterator it(rows, a); it; ++it)
-                            cols.push_back(it.col());
-                sort(cols.begin(), cols.end());
-                cols.erase(unique(cols.begin(), cols.end()), cols.end());
-                Dense P = Dense::Zero(81, cols.size());
-                for (int i = 0; i < 81; ++i)
-                    if (int a = mesh.ids[k][i]; a >= 0)
-                        for (decltype(rows)::InnerIterator it(rows, a); it; ++it)
-                            P(i, lower_bound(cols.begin(), cols.end(), it.col()) - cols.begin()) = it.value();
-                Dense C = P.transpose() * (mesh.stiffness[k] * P);
-                for (int j = 0; j < C.cols(); ++j)
-                    for (int i = j; i < C.rows(); ++i)
-                        entries[{cols[i], cols[j]}] += C(i, j);
-            }
-            for (auto [ij, v] : entries)
-                t.emplace_back(ij.first, ij.second, v);
-            Sparse C(nc, nc);
-            C.setFromTriplets(t.begin(), t.end());
-            coarse.compute(C);
-            if (coarse.info() != Eigen::Success || coarse.vectorD().minCoeff() <= 0)
-                throw runtime_error("Singular coarse problem");
         }
-        Vector solve(const Vector& b) const
+        Data(const std::vector<Vec>& p, const std::vector<Index>& a, Index nn, const FreeMask& free, const Mul& A)
         {
-            Vector x = Vector::Zero(b.size());
-            if (Z.cols())
-                x = Z * coarse.solve(Z.transpose() * b);
-            vector<Vector> corrections(patches.size());
-#pragma omp parallel for schedule(dynamic)
-            for (int i = 0; i < int(patches.size()); ++i) {
-                auto& p = patches[i];
-                if (!p.dofs.empty())
-                    corrections[i] = p.local.solve(b(p.dofs));
+            using namespace std;
+            constexpr int width = 2;
+            const int n = p.size();
+            Index ng;
+            for (int d = 0; d < 3; ++d)
+                ng[d] = max(1, nn[d] / width);
+            auto off = [](Index a, Index n) { return a[0] + n[0] * (a[1] + n[1] * a[2]); };
+            auto clip = [](Index a, Index n) {
+                for (int d = 0; d < 3; d++)
+                    if (a[d] < 0 || a[d] >= n[d])
+                        return false;
+                return true;
+            };
+            auto color = [](Index a) { return a[0] % 3 + 3 * (a[1] % 3 + 3 * (a[2] % 3)); };
+            vector<int> layout(nn[0] * nn[1] * nn[2], -1), gl(ng[0] * ng[1] * ng[2], -1);
+            array<vector<int>, 27> col;
+            array<vector<Pair>, 27> read;
+            nodes.resize(n);
+            e.resize(n);
+            inv.resize(n);
+            vector<M> D(n, M::Zero());
+            for (int i = 0; i < n; ++i) {
+                Index g;
+                for (int d = 0; d < 3; ++d)
+                    g[d] = min(ng[d] - 1, a[i][d] / width);
+                layout[off(a[i], nn)] = i;
+                col[color(a[i])].push_back(i);
+                int& k = gl[off(g, ng)];
+                if (k < 0) {
+                    k = groups.size();
+                    groups.emplace_back();
+                    groups.back().cell = g;
+                }
+                groups[k].nodes.push_back(i);
             }
-            for (int i = 0; i < int(patches.size()); ++i)
-                if (!patches[i].dofs.empty())
-                    x(patches[i].dofs) += corrections[i];
-            return x;
+            for (int i : layout)
+                if (i >= 0)
+                    order.push_back(i);
+            for (int i = 0; i < n; i++)
+                for (int d = 0; d < 3; ++d)
+                    if (a[i][d] % 2)
+                        for (int t : {-1, 1}) {
+                            auto b = a[i];
+                            b[d] += t;
+                            if (!clip(b, nn))
+                                continue;
+                            int j = layout[off(b, nn)];
+                            if (j < 0)
+                                continue;
+                            int hi = t > 0 ? j : i, lo = t > 0 ? i : j;
+                            e[hi][d].lo = lo;
+                            read[color(b)].push_back({i, hi, d});
+                        }
+            Field x(n), y(n);
+            for (int c = 0; c < 27; c++)
+                for (int k = 0; k < 3; k++) {
+                    fill(x.begin(), x.end(), Vec {});
+                    for (int i : col[c])
+                        if (free[i][k])
+                            x[i][k] = 1;
+                    A(x, y, k);
+                    for (int i : col[c])
+                        for (int v = 0; v < 3; v++)
+                            if (free[i][v] && free[i][k])
+                                D[i](v, k) = y[i][v];
+                    for (auto [row, hi, d] : read[c]) {
+                        auto& edge = e[hi][d];
+                        int j = hi == row ? edge.lo : hi;
+                        if (!free[j][k])
+                            continue;
+                        for (int v = 0; v < 3; v++)
+                            if (free[row][v]) {
+                                if (hi == row)
+                                    edge.L(v, k) = y[row][v];
+                                else
+                                    edge.L(k, v) = y[row][v];
+                            }
+                    }
+                }
+            for (int i : order) {
+                M h = .5 * (D[i] + D[i].transpose());
+                for (int k = 0; k < 3; k++)
+                    if (!free[i][k])
+                        h(k, k) = 1;
+                Eigen::LLT<M> llt(h);
+                if (llt.info() != Eigen::Success)
+                    throw runtime_error("bad diag");
+                M m = llt.solve(M::Identity());
+                for (int k = 0; k < 3; k++)
+                    if (!free[i][k])
+                        m.row(k).setZero(), m.col(k).setZero();
+                inv[i] = m.cast<float>();
+                for (auto& ed : e[i])
+                    if (ed.lo >= 0)
+                        ed.L = (ed.L * inv[ed.lo]).eval();
+            }
+            vector<M>().swap(D);
+            for (auto& v : read)
+                vector<Pair>().swap(v);
+            for (auto& g : groups) {
+                V mean = V::Zero();
+                for (int i : g.nodes)
+                    mean += Eigen::Map<const V>(p[i].data());
+                mean /= g.nodes.size();
+                for (int i : g.nodes) {
+                    auto& w = nodes[i].w;
+                    w.setZero();
+                    w.leftCols<3>() = F::Identity();
+                    V d = Eigen::Map<const V>(p[i].data()) - mean;
+                    w(1, 3) = -d[2];
+                    w(2, 3) = d[1];
+                    w(0, 4) = d[2];
+                    w(2, 4) = -d[0];
+                    w(0, 5) = -d[1];
+                    w(1, 5) = d[0];
+                    for (int k = 0; k < 3; k++)
+                        if (!free[i][k])
+                            w.row(k).setZero();
+                }
+            }
+            for (auto& g : groups) {
+                int k = 0;
+                for (int m = 0; m < modes; m++) {
+                    double n0 = 0;
+                    for (int i : g.nodes)
+                        n0 += nodes[i].w.col(m).squaredNorm();
+                    if (!n0)
+                        continue;
+                    for (int j = 0; j < k; j++) {
+                        double c = 0;
+                        for (int i : g.nodes)
+                            c += nodes[i].w.col(m).dot(nodes[i].w.col(j));
+                        for (int i : g.nodes)
+                            nodes[i].w.col(m) -= float(c) * nodes[i].w.col(j);
+                    }
+                    double n1 = 0;
+                    for (int i : g.nodes)
+                        n1 += nodes[i].w.col(m).squaredNorm();
+                    if (n1 <= 1e-10 * n0)
+                        continue;
+                    for (int i : g.nodes)
+                        nodes[i].w.col(k) = (nodes[i].w.col(m) / float(std::sqrt(n1))).eval();
+                    k++;
+                }
+                g.k = k;
+                g.off = nc;
+                nc += k;
+            }
+            Eigen::VectorXi capacity = Eigen::VectorXi::Zero(nc);
+            for (auto& g : groups) {
+                int larger = 0;
+                for (int zz = -1; zz <= 1; zz++)
+                    for (int yy = -1; yy <= 1; yy++)
+                        for (int xx = -1; xx <= 1; xx++) {
+                            Index h {g.cell[0] + xx, g.cell[1] + yy, g.cell[2] + zz};
+                            if (!clip(h, ng))
+                                continue;
+                            int j = gl[off(h, ng)];
+                            if (j >= 0 && groups[j].off > g.off)
+                                larger += groups[j].k;
+                        }
+                for (int k = 0; k < g.k; k++)
+                    capacity[g.off + k] = larger + g.k - k;
+            }
+            S H(nc, nc);
+            H.reserve(capacity);
+
+            // Block acyclic coloring for a one-ring hexahedral coarse graph.
+            // The 26 neighbor offsets have distinct scores -13..-1, 1..13.
+            // For any distinct color pair each vertex has at most two neighbors.
+            // A nonbacktracking pair of steps translates by a fixed nonzero vector,
+            // so its component on a finite non-periodic grid is a path, never a cycle.
+            auto ac = [](Index a) { return (a[0] + 3 * a[1] + 9 * a[2]) % 14; };
+            std::array<std::vector<int>, 14> sets;
+            std::array<std::vector<std::pair<int, int>>, 14 * 14> pairs;
+            for (int j = 0; j < int(groups.size()); j++) {
+                auto& g = groups[j];
+                int c = ac(g.cell);
+                sets[c].push_back(j);
+                for (int z = -1; z <= 1; z++)
+                    for (int y = -1; y <= 1; y++)
+                        for (int x = -1; x <= 1; x++) {
+                            Index t {g.cell[0] + x, g.cell[1] + y, g.cell[2] + z};
+                            if (!clip(t, ng))
+                                continue;
+                            int h = gl[off(t, ng)];
+                            if (h <= j)
+                                continue;
+                            int d = ac(t);
+                            if (c == d)
+                                throw runtime_error("bad color");
+                            pairs[14 * min(c, d) + max(c, d)].emplace_back(j, h);
+                        }
+            }
+            {
+                std::vector<EV> resp(14 * modes);
+                for (int c = 0; c < 14; c++)
+                    for (int k = 0; k < modes; k++) {
+                        EV& b = resp[c * modes + k];
+                        b = EV::Zero(nc);
+                        if (sets[c].empty())
+                            continue;
+                        fill(x.begin(), x.end(), Vec {});
+                        for (int j : sets[c])
+                            if (k < groups[j].k)
+                                for (int i : groups[j].nodes)
+                                    Eigen::Map<V>(x[i].data()) = nodes[i].w.col(k).cast<double>();
+                        A(x, y, -1);
+                        restrict(y, b);
+                        for (int j : sets[c]) {
+                            auto& g = groups[j];
+                            if (k >= g.k)
+                                continue;
+                            for (int i = k; i < g.k; i++)
+                                if (b[g.off + i] != 0)
+                                    H.coeffRef(g.off + i, g.off + k) = b[g.off + i];
+                        }
+                    }
+                std::vector<int> degree(groups.size()), other(groups.size()), queue;
+                for (auto& es : pairs) {
+                    if (es.empty())
+                        continue;
+                    for (auto [i, j] : es) {
+                        ++degree[i];
+                        ++degree[j];
+                        other[i] ^= j;
+                        other[j] ^= i;
+                    }
+                    queue.clear();
+                    for (auto [i, j] : es) {
+                        if (degree[i] == 1)
+                            queue.push_back(i);
+                        if (degree[j] == 1)
+                            queue.push_back(j);
+                    }
+                    size_t done = 0;
+                    while (!queue.empty()) {
+                        int i = queue.back();
+                        queue.pop_back();
+                        if (!degree[i])
+                            continue;
+                        int j = other[i];
+                        auto& g = groups[i];
+                        auto& h = groups[j];
+                        int a = ac(g.cell), b = ac(h.cell);
+                        for (int l = 0; l < g.k; l++)
+                            for (int k = 0; k < h.k; k++) {
+                                int row = g.off + l, col = h.off + k;
+                                double val = resp[b * modes + k][row];
+                                resp[a * modes + l][col] -= val;
+                                if (val != 0)
+                                    H.coeffRef(max(row, col), min(row, col)) = val;
+                            }
+                        ++done;
+                        degree[i] = 0;
+                        other[i] = 0;
+                        other[j] ^= i;
+                        if (--degree[j] == 1)
+                            queue.push_back(j);
+                    }
+                    if (done != es.size())
+                        throw runtime_error("coarse coloring cycle");
+                }
+            }
+            H.makeCompressed();
+            H.data().squeeze();
+            // Drop values at the scale of roundoff from subtractive reconstruction.
+            EV dd = H.diagonal().array().sqrt();
+            H.prune([&](int i, int j, double x) { return i == j || std::abs(x) > 1e-13 * (dd[i] * dd[j]); });
+            H.makeCompressed();
+            Field().swap(x);
+            Field().swap(y);
+
+            // Second algebraic level: span the same six masked rigid motions over groups of groups.
+            // T is obtained by restricting these modes into the first-level orthonormal basis,
+            // not by interpolating vertex values. No local elasticity problem is solved.
+            std::map<Index, std::vector<int>> ag2;
+            for (int i = 0; i < int(groups.size()); i++) {
+                auto a = groups[i].cell;
+                for (int& j : a)
+                    j /= 2;
+                ag2[a].push_back(i);
+            }
+            std::vector<Eigen::Triplet<double>> ts;
+            ts.reserve(6 * nc);
+            int n2 = 0;
+            for (auto& [key, jj] : ag2) {
+                Eigen::Vector3d mid = V::Zero();
+                int np = 0, sz = 0;
+                for (int j : jj) {
+                    sz += groups[j].k;
+                    for (int i : groups[j].nodes) {
+                        mid += Eigen::Map<const V>(p[i].data());
+                        np++;
+                    }
+                }
+                if (sz == 0)
+                    continue;
+                mid /= np;
+                Eigen::MatrixXd raw = Eigen::MatrixXd::Zero(sz, 6);
+                int pos = 0;
+                for (int j : jj) {
+                    auto& g = groups[j];
+                    for (int i : g.nodes) {
+                        V d = Eigen::Map<const V>(p[i].data()) - mid;
+                        Eigen::Matrix<double, 3, 6> r = Eigen::Matrix<double, 3, 6>::Zero();
+                        r.leftCols<3>() = M::Identity();
+                        r(1, 3) = -d[2];
+                        r(2, 3) = d[1];
+                        r(0, 4) = d[2];
+                        r(2, 4) = -d[0];
+                        r(0, 5) = -d[1];
+                        r(1, 5) = d[0];
+                        for (int k = 0; k < 3; k++)
+                            if (!free[i][k])
+                                r.row(k).setZero();
+                        raw.middleRows(pos, g.k).noalias() += nodes[i].w.leftCols(g.k).cast<double>().transpose() * r;
+                    }
+                    pos += g.k;
+                }
+                for (int k = 0; k < 6; k++)
+                    if (raw.col(k).norm())
+                        raw.col(k).normalize();
+                Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(raw);
+                qr.setThreshold(1e-6);
+                int rank = qr.rank();
+                Eigen::MatrixXd Q = qr.householderQ() * Eigen::MatrixXd::Identity(sz, rank);
+                pos = 0;
+                for (int j : jj) {
+                    auto& g = groups[j];
+                    for (int k = 0; k < rank; k++)
+                        for (int l = 0; l < g.k; l++)
+                            ts.emplace_back(g.off + l, n2 + k, Q(pos + l, k));
+                    pos += g.k;
+                }
+                n2 += rank;
+            }
+            p2.resize(nc, n2);
+            p2.setFromTriplets(ts.begin(), ts.end());
+            std::vector<Eigen::Triplet<double>>().swap(ts);
+            S h2;
+            {
+                S t = H.selfadjointView<Eigen::Lower>() * p2;
+                h2 = p2.transpose() * t;
+                h2.makeCompressed();
+            }
+            chol.compute(h2);
+            if (chol.info() != Eigen::Success || (chol.vectorD().array() <= 0).any())
+                throw std::runtime_error("supercoarse not SPD");
+
+            // Row i of the factor (block i = k selected rigid-motion coordinates)
+            // is the last k rows of chol(H[J,J])^{-1} on J = chosen predecessors + i.
+            // Hence G is invertible as a block lower triangular matrix, and G^tG SPD.
+            using W = std::array<double, 27>;
+            std::vector<W> weight(groups.size(), W {});
+            std::vector<int> owner(nc);
+            for (int g = 0; g < int(groups.size()); g++)
+                for (int j = 0; j < groups[g].k; j++)
+                    owner[groups[g].off + j] = g;
+            auto code = [](const Index& v, const Index& w) {
+                return (1 + v[0] - w[0]) + 3 * (1 + v[1] - w[1]) + 9 * (1 + v[2] - w[2]);
+            };
+            EV invdiag = dd.cwiseInverse();
+            for (int j = 0; j < H.outerSize(); j++)
+                for (S::InnerIterator t(H, j); t; ++t) {
+                    int i = t.row(), g = owner[i], h = owner[j];
+                    if (g == h)
+                        continue;
+                    double u = t.value() * invdiag[i] * invdiag[j];
+                    weight[g][code(groups[h].cell, groups[g].cell)] += u * u;
+                }
+            constexpr int per = 2;
+            fa.resize(nc, nc);
+            fa.reserve(Eigen::VectorXi::Constant(nc, modes * (per + 1)));
+            for (int g = 0; g < int(groups.size()); g++) {
+                auto& G = groups[g];
+                if (!G.k)
+                    continue;
+                std::vector<std::pair<double, int>> edges;
+                for (int dz = -1; dz <= 1; dz++)
+                    for (int dy = -1; dy <= 1; dy++)
+                        for (int dx = -1; dx <= 1; dx++) {
+                            Index h {G.cell[0] + dx, G.cell[1] + dy, G.cell[2] + dz};
+                            if (!clip(h, ng))
+                                continue;
+                            int j = gl[off(h, ng)];
+                            if (j < 0 || j >= g || !groups[j].k)
+                                continue;
+                            double w = weight[g][code(h, G.cell)];
+                            if (w > 0)
+                                edges.emplace_back(-w, j);
+                        }
+                std::sort(edges.begin(), edges.end());
+                if (int(edges.size()) > per)
+                    edges.resize(per);
+                std::vector<int> jj;
+                for (auto [w, h] : edges)
+                    for (int k = 0; k < groups[h].k; k++)
+                        jj.push_back(groups[h].off + k);
+                std::sort(jj.begin(), jj.end());
+                int begin = jj.size();
+                for (int k = 0; k < G.k; k++)
+                    jj.push_back(G.off + k);
+                int sz = jj.size();
+                Eigen::MatrixXd gram = Eigen::MatrixXd::Zero(sz, sz);
+                for (int i = 0; i < sz; i++)
+                    for (int j = 0; j <= i; j++)
+                        gram(i, j) = H.coeff(jj[i], jj[j]);
+                Eigen::LLT<Eigen::MatrixXd> L(gram);
+                if (L.info() != Eigen::Success)
+                    throw runtime_error("true coarse principal submatrix not SPD");
+                // W = inv(L)^t [0;I]; only selected rows of inv(L) are needed.
+                Eigen::MatrixXd last = Eigen::MatrixXd::Zero(sz, G.k);
+                last.bottomRows(G.k).setIdentity();
+                L.matrixU().solveInPlace(last);
+                for (int i = 0; i < G.k; i++)
+                    for (int j = 0; j <= begin + i; j++)
+                        if (last(j, i) != 0)
+                            fa.insert(G.off + i, jj[j]) = last(j, i);
+            }
+            fa.makeCompressed();
+            fa.data().squeeze();
+        }
+
+        void restrict(const Field& r, EV& b) const
+        {
+            b.setZero();
+            for (int j = 0; j < (int)groups.size(); j++) {
+                auto& g = groups[j];
+                auto bb = b.segment(g.off, g.k);
+                for (int i : g.nodes)
+                    bb.noalias()
+                        += nodes[i].w.leftCols(g.k).transpose().cast<double>() * Eigen::Map<const V>(r[i].data());
+            }
+        }
+        void apply(const Field& r, Field& z) const
+        {
+            EV b(nc);
+            restrict(r, b);
+            EV bb = p2.transpose() * b;
+            EV qq = chol.solve(bb);
+            EV q = fa.transpose() * (fa * b) + p2 * qq;
+            smooth(r, z);
+            for (auto& g : groups) {
+                auto t = q.segment(g.off, g.k);
+                for (int i : g.nodes)
+                    Eigen::Map<V>(z[i].data()).noalias() += nodes[i].w.leftCols(g.k).cast<double>() * t;
+            }
         }
     };
+    Preconditioner::Preconditioner(const std::vector<Vec>& points, const std::vector<Index>& logical_nodes,
+        Index extent, const FreeMask& free, const std::function<void(const Field&, Field&, int)>& apply)
+        : data(std::make_unique<Data>(points, logical_nodes, extent, free, apply))
+    {
+    }
 
-    Preconditioner::Preconditioner(
-        const Model& m, const Result& r, const FreeMask& d, const function<void(int, double*)>& build)
-    {
-        Mesh mesh(m, r, d, build);
-        data = make_unique<Data>(mesh);
-    }
     Preconditioner::~Preconditioner() = default;
-    void Preconditioner::apply(const vector<Vec>& r, vector<Vec>& z) const
-    {
-        Vector b(data->components.size());
-        int i = 0;
-        for (int k : data->components)
-            b[i++] = r[k / 3][k % 3];
-        Vector x = data->solve(b);
-        i = 0;
-        for (int k : data->components)
-            z[k / 3][k % 3] = x[i++];
-    }
+
+    void Preconditioner::apply(const Field& r, Field& z) const { data->apply(r, z); }
 }

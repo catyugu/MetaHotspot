@@ -172,7 +172,8 @@ namespace thermo {
                     scatter_stress(f, g, s, cell.inv);
                 }
             }
-            void apply(const Result& result, const array<vector<int>, 8>& colors, const Field& u, Field& out) const
+            void apply(const Result& result, const array<vector<int>, 8>& colors, const Field& u, Field& out,
+                int component = -1) const
             {
                 fill(out.begin(), out.end(), Vec {});
                 // Same-color cells have disjoint Q2 nodes, so scatter needs no atomics.
@@ -188,9 +189,50 @@ namespace thermo {
                             int k = group[l];
                             const auto& cell = data[k];
                             const auto& nodes = result.elements[k].nodes;
+                            // A fine color occurs at most once in a Q2 cell.
+                            // Only the diagonal and adjacent axial rows are read.
+                            if (component >= 0) {
+                                int a = 0;
+                                while (a < 27 && u[nodes[a]][component] == 0)
+                                    ++a;
+                                if (a == 27)
+                                    continue;
+                                int pick[4] = {a}, count = 1;
+                                for (int d : {1, 3, 9}) {
+                                    int digit = a / d % 3;
+                                    if (digit != 1)
+                                        pick[count++] = a + (1 - digit) * d;
+                                }
+                                Vec accum[4] {};
+                                for (int q = 0; q < 27; ++q) {
+                                    const auto& g = gradients[q];
+                                    double x = g[a][0] * cell.inv[0], y = g[a][1] * cell.inv[1],
+                                           z = g[a][2] * cell.inv[2];
+                                    Voigt v = component == 0 ? Voigt {x, 0, 0, 0, z, y}
+                                        : component == 1     ? Voigt {0, y, 0, z, 0, x}
+                                                             : Voigt {0, 0, z, y, x, 0};
+                                    auto [xx, yy, zz, yz, xz, xy] = multiply(cell.weighted[q], v);
+                                    for (int j = 0; j < count; j++) {
+                                        auto& b = g[pick[j]];
+                                        double X = b[0] * cell.inv[0], Y = b[1] * cell.inv[1], Z = b[2] * cell.inv[2];
+                                        accum[j][0] += xx * X + xy * Y + xz * Z;
+                                        accum[j][1] += xy * X + yy * Y + yz * Z;
+                                        accum[j][2] += xz * X + yz * Y + zz * Z;
+                                    }
+                                }
+                                for (int j = 0; j < count; j++)
+                                    for (int d = 0; d < 3; d++)
+                                        out[nodes[pick[j]]][d] += accum[j][d];
+                                continue;
+                            }
                             Local local, f {};
-                            for (int a = 0; a < 27; ++a)
+                            bool nonzero = false;
+                            for (int a = 0; a < 27; ++a) {
                                 local[a] = u[nodes[a]];
+                                nonzero |= local[a] != Vec {};
+                            }
+                            if (!nonzero)
+                                continue;
                             apply_cell(cell, local, f);
                             for (int a = 0; a < 27; ++a)
                                 for (int j = 0; j < 3; ++j)
@@ -204,6 +246,8 @@ namespace thermo {
         struct System : Kernel {
             Result result;
             Field rhs;
+            Index fine;
+            vector<Index> logical;
 
             array<vector<int>, 8> colors;
             const array<Basis, 27> rule = basis(true);
@@ -212,7 +256,7 @@ namespace thermo {
             {
                 for (const auto& m : model.materials)
                     m.validate();
-                Index n, fine;
+                Index n;
                 for (int d = 0; d < 3; ++d) {
                     const auto& axis = model.axes[d];
                     if (axis.size() < 2 || !isfinite(axis[0]))
@@ -248,6 +292,7 @@ namespace thermo {
                                 int& node = ids[id({2 * i + x, 2 * j + y, 2 * k + z}, fine)];
                                 if (node < 0) {
                                     node = int(result.points.size());
+                                    logical.push_back({2 * i + x, 2 * j + y, 2 * k + z});
                                     Vec p, local {0.5 * x, 0.5 * y, 0.5 * z};
                                     Index base {i, j, k};
                                     for (int d = 0; d < 3; ++d) {
@@ -337,16 +382,8 @@ namespace thermo {
         sys.setup(model);
         auto& result = sys.result;
         auto& u = result.displacement;
-        detail::Preconditioner geneo(model, result, sys.active, [&](int k, double* values) {
-            const auto& cell = sys.data[k];
-            for (int j = 0; j < 81; ++j) {
-                Local unit {}, col {};
-                unit[j / 3][j % 3] = 1;
-                sys.apply_cell(cell, unit, col);
-                for (int i = 0; i < 81; ++i)
-                    values[81 * j + i] = col[i / 3][i % 3];
-            }
-        });
+        detail::Preconditioner preconditioner(result.points, sys.logical, sys.fine, sys.active,
+            [&](const Field& x, Field& y, int component) { sys.Kernel::apply(result, sys.colors, x, y, component); });
         auto ready = Clock::now();
         result.setup_seconds = chrono::duration<double>(ready - start).count();
         Field r(u.size()), p(u.size()), ap(u.size()), z(u.size());
@@ -363,7 +400,7 @@ namespace thermo {
         while (norm > tolerance * initial) {
             if (++result.iterations > limit)
                 throw runtime_error("PCG iteration limit exceeded");
-            geneo.apply(r, z);
+            preconditioner.apply(r, z);
             double rho = dot(r, z);
             if (!(rho > 0))
                 throw runtime_error("PCG preconditioner is not positive definite");

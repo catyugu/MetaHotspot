@@ -8,7 +8,8 @@ namespace thermo::detail {
         std::unique_ptr<Data> data;
 
     public:
-        Preconditioner(const Model&, const Result&, const FreeMask&, const std::function<void(int, double*)>&);
+        Preconditioner(const std::vector<Vec>&, const std::vector<Index>&, Index, const FreeMask&,
+            const std::function<void(const std::vector<Vec>&, std::vector<Vec>&, int)>&);
         ~Preconditioner();
         void apply(const std::vector<Vec>&, std::vector<Vec>&) const;
     };
