@@ -16,11 +16,105 @@ namespace thermo::detail {
         using Dense = Eigen::MatrixXd;
         using Factor = Eigen::SimplicialLDLT<Sparse>;
         using Ids = array<int, 81>;
+        // Eliminate consecutive columns sharing the same remaining neighbours.
+        struct Front {
+            int start;
+            vector<int> rows;
+            Dense L, W;
+        };
+        struct BlockFactor {
+            Eigen::PermutationMatrix<Eigen::Dynamic> perm;
+            vector<Front> fronts;
+            Vector apply(const Vector& b) const {
+                Vector x=perm.transpose()*b;
+                Vector tmp(b.size());
+                for(auto& f:fronts){
+                    auto t=x.segment(f.start,f.L.rows());
+                    f.L.triangularView<Eigen::Lower>().solveInPlace(t);
+                    auto y=tmp.head(f.rows.size());
+                    y.noalias()=f.W*t;
+                    for(int i=0;i<y.size();++i)x[f.rows[i]]-=y[i];
+                }
+                for(auto it=fronts.rbegin();it!=fronts.rend();++it){
+                    auto& f=*it;
+                    auto t=x.segment(f.start,f.L.rows());
+                    auto y=tmp.head(f.rows.size());
+                    for(int i=0;i<y.size();++i)y[i]=x[f.rows[i]];
+                    t.noalias()-=f.W.transpose()*y;
+                    f.L.transpose().triangularView<Eigen::Upper>().solveInPlace(t);
+                }
+                return perm*x;
+            }
+            void compute(const Sparse& A) {
+                Eigen::AMDOrdering<int> order;
+                order(A.selfadjointView<Eigen::Lower>(),perm);
+                int n=A.rows();
+                Dense M=Dense::Zero(n,n);
+                Eigen::PermutationMatrix<Eigen::Dynamic> ip=perm.inverse();
+                vector<vector<int>> graph(n);
+                for(int j=0;j<n;++j)
+                    for(Sparse::InnerIterator it(A,j);it;++it){
+                        int a=ip.indices()[it.row()], b=ip.indices()[j];
+                        if(a<b) swap(a,b);
+                        M(a,b)=it.value();
+                        if(a>b)graph[b].push_back(a);
+                    }
+                for(int j=0;j<n;){
+                    auto& r=graph[j];
+                    sort(r.begin(),r.end());
+                    r.erase(unique(r.begin(),r.end()),r.end());
+                    int w=1;
+                    while(w<=int(r.size()) && r[w-1]==j+w){
+                        auto& next=graph[j+w];
+                        if(!all_of(next.begin(),next.end(),[&](int i){return binary_search(r.begin()+w,r.end(),i);})) break;
+                        ++w;
+                    }
+                    r.erase(r.begin(),r.begin()+w-1);
+                    if(!r.empty()){
+                        auto& next=graph[r.front()];
+                        next.insert(next.end(),r.begin()+1,r.end());
+                    }
+                    Eigen::LLT<Dense> chol(M.block(j,j,w,w));
+                    if(chol.info()!=Eigen::Success)throw runtime_error("Nonpositive local pivot");
+                    int h=r.size();
+                    Dense W(h,w);
+                    for(int a=0;a<h;++a)W.row(a)=M.block(r[a],j,1,w);
+                    Dense L=chol.matrixL();
+                    if(h){
+                        auto wt=W.transpose(); L.triangularView<Eigen::Lower>().solveInPlace(wt);
+                        Dense update=W*W.transpose();
+                        for(int b=0;b<h;++b)
+                            for(int a=b;a<h;++a)M(r[a],r[b])-=update(a,b);
+                    }
+                    fronts.push_back({j,move(r),move(L),move(W)});
+                    j+=w;
+                }
+            }
+            Dense solve(const Dense& b) const {
+                Dense x=perm.transpose()*b;
+                for(auto& f:fronts){
+                    auto t=x.middleRows(f.start,f.L.rows());
+                    f.L.triangularView<Eigen::Lower>().solveInPlace(t);
+                    if(f.rows.size()) x(f.rows,Eigen::all)-=(f.W*t).eval();
+                }
+                for(auto it=fronts.rbegin();it!=fronts.rend();++it){
+                    auto& f=*it;
+                    auto t=x.middleRows(f.start,f.L.rows());
+                    if(f.rows.size())t.noalias()-=f.W.transpose()*x(f.rows,Eigen::all).eval();
+                    f.L.transpose().triangularView<Eigen::Upper>().solveInPlace(t);
+                }
+                return perm*x;
+            }
+        };
         struct Mesh {
             vector<int> components;
             vector<Ids> ids;
             vector<Index> cells;
-            vector<Dense> stiffness;
+            vector<array<double,3321>> stiffness;
+            double entry(int k, int i, int j) const {
+                if (i < j) swap(i,j);
+                return stiffness[k][i*(i+1)/2+j];
+            }
             Mesh(const Model& model, const Result& result, const FreeMask& active,
                 const function<void(int, double*)>& build)
             {
@@ -40,11 +134,14 @@ namespace thermo::detail {
                 for (int k = 0; k < int(cells.size()); ++k) {
                     for (int j = 0; j < 81; ++j)
                         ids[k][j] = map[3 * result.elements[k].nodes[j / 3] + j % 3];
-                    stiffness[k].resize(81, 81);
-                    build(k, stiffness[k].data());
+                    Dense K(81,81);
+                    build(k,K.data());
+                    for(int i=0;i<81;++i)
+                        for(int j=0;j<=i;++j)
+                            stiffness[k][i*(i+1)/2+j]=K(i,j);
                 }
             }
-            Sparse assemble(const vector<int>& elems, const vector<int>& map, int n) const
+            Sparse assemble(const vector<int>& elems, const vector<int>& map, int n, bool triangular=false) const
             {
                 vector<Triplet> t;
                 t.reserve(elems.size() * 6561);
@@ -55,8 +152,8 @@ namespace thermo::detail {
                             continue;
                         for (int i = 0; i < 81; ++i) {
                             int a = ids[k][i];
-                            if (a >= 0 && map[a] >= 0)
-                                t.emplace_back(map[a], map[b], stiffness[k](i, j));
+                            if (a >= 0 && map[a] >= (triangular ? map[b] : 0))
+                                t.emplace_back(map[a], map[b], entry(k,i,j));
                         }
                     }
                 Sparse A(n, n);
@@ -66,7 +163,7 @@ namespace thermo::detail {
         };
         struct Patch {
             vector<int> cells, dofs;
-            Factor local;
+            BlockFactor local;
             Dense modes;
 
             void setup(const Mesh& mesh, const vector<int>& count, const vector<int>& owners, const vector<int>& visits,
@@ -90,10 +187,8 @@ namespace thermo::detail {
                 if (!m)
                     return;
                 // Only functions supported entirely on this patch enter the Dirichlet solve.
-                Sparse A = mesh.assemble(cells, map, m);
+                Sparse A = mesh.assemble(cells, map, m, true);
                 local.compute(A);
-                if (local.info() != Eigen::Success || local.vectorD().minCoeff() <= 0)
-                    throw runtime_error("Singular patch");
                 if (overlap.empty())
                     return;
                 Vector weight(m);
@@ -106,13 +201,12 @@ namespace thermo::detail {
                 for (int a : all)
                     if (map[a] < 0)
                         map[a] = n++;
-                Sparse K = mesh.assemble(cells, map, n);
+                Sparse K = mesh.assemble(cells, map, n, true);
                 Sparse shift(n, n);
                 shift.setIdentity();
                 K += shift * (K.diagonal().maxCoeff() * 1e-10);
-                Factor inverse(K);
-                if (inverse.info() != Eigen::Success || inverse.vectorD().minCoeff() <= 0)
-                    throw runtime_error("Invalid Neumann factor");
+                BlockFactor inverse;
+                inverse.compute(K);
                 // Block inverse iteration on the shifted pencil. Normalize in the shifted
                 // energy metric, discarding directions annihilated by the overlap operator.
                 int p = min(m, 10);
@@ -133,6 +227,7 @@ namespace thermo::detail {
                     X = Y.topRows(m) * eig.eigenvectors().rightCols(keep)
                         * eig.eigenvalues().tail(keep).cwiseSqrt().cwiseInverse().asDiagonal();
                     p = keep;
+
                 }
                 Eigen::SelfAdjointEigenSolver<Dense> eig(X.transpose() * (B * X));
                 if (eig.info() != Eigen::Success)
@@ -250,7 +345,11 @@ namespace thermo::detail {
                     if (int a = mesh.ids[k][i]; a >= 0)
                         for (decltype(rows)::InnerIterator it(rows, a); it; ++it)
                             P(i, lower_bound(cols.begin(), cols.end(), it.col()) - cols.begin()) = it.value();
-                Dense C = P.transpose() * (mesh.stiffness[k] * P);
+                Dense K(81,81);
+                for(int i=0;i<81;++i)
+                    for(int j=0;j<=i;++j)
+                        K(i,j)=K(j,i)=mesh.entry(k,i,j);
+                Dense C = P.transpose() * (K * P);
                 for (int j = 0; j < C.cols(); ++j)
                     for (int i = j; i < C.rows(); ++i)
                         entries[{cols[i], cols[j]}] += C(i, j);
@@ -273,7 +372,7 @@ namespace thermo::detail {
             for (int i = 0; i < int(patches.size()); ++i) {
                 auto& p = patches[i];
                 if (!p.dofs.empty())
-                    corrections[i] = p.local.solve(b(p.dofs));
+                    corrections[i] = p.local.apply(b(p.dofs));
             }
             for (int i = 0; i < int(patches.size()); ++i)
                 if (!patches[i].dofs.empty())
@@ -301,3 +400,4 @@ namespace thermo::detail {
             z[k / 3][k % 3] = x[i++];
     }
 }
+
