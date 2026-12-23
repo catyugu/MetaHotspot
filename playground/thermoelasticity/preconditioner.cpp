@@ -34,7 +34,7 @@ namespace thermo::detail {
         };
         std::vector<F> inv;
         std::vector<int> order;
-        std::vector<std::array<Edge, 3>> e;
+        std::vector<Edge> factor;
         std::vector<Node> nodes;
         std::vector<Group> groups;
         int nc = 0;
@@ -45,32 +45,25 @@ namespace thermo::detail {
         void smooth(const Field& r, Field& z) const
         {
             for (int i : order) {
-                auto t = Eigen::Map<V>(z[i].data());
-                t = Eigen::Map<const V>(r[i].data());
-                for (auto& v : e[i])
-                    if (v.lo >= 0)
-                        t.noalias() -= v.L.cast<double>() * Eigen::Map<const V>(z[v.lo].data());
+                V t = Eigen::Map<const V>(r[i].data());
+                const auto& b = factor[i];
+                if (b.lo >= 0)
+                    t.noalias() -= b.L.cast<double>() * Eigen::Map<const V>(r[b.lo].data());
+                Eigen::Map<V>(z[i].data()) = inv[i].cast<double>() * t;
             }
+            // Earlier rows have already propagated their own (unchanged) intermediate.
             for (int i : order) {
-                auto t = Eigen::Map<V>(z[i].data());
-                t = inv[i].cast<double>() * t;
-            }
-            for (auto it = order.rbegin(); it != order.rend(); ++it) {
-                int i = *it;
-                for (auto& v : e[i])
-                    if (v.lo >= 0)
-                        Eigen::Map<V>(z[v.lo].data()).noalias()
-                            -= v.L.cast<double>().transpose() * Eigen::Map<const V>(z[i].data());
+                const auto& b = factor[i];
+                if (b.lo >= 0)
+                    Eigen::Map<V>(z[b.lo].data()).noalias()
+                        -= b.L.cast<double>().transpose() * Eigen::Map<const V>(z[i].data());
             }
         }
         Data(const std::vector<Vec>& p, const std::vector<Index>& a, Index nn, const FreeMask& free, const Mul& A)
         {
             using namespace std;
-            constexpr int width = 2;
             const int n = p.size();
             Index ng;
-            for (int d = 0; d < 3; ++d)
-                ng[d] = max(1, nn[d] / width);
             auto off = [](Index a, Index n) { return a[0] + n[0] * (a[1] + n[1] * a[2]); };
             auto clip = [](Index a, Index n) {
                 for (int d = 0; d < 3; d++)
@@ -79,26 +72,17 @@ namespace thermo::detail {
                 return true;
             };
             auto color = [](Index a) { return a[0] % 3 + 3 * (a[1] % 3 + 3 * (a[2] % 3)); };
-            vector<int> layout(nn[0] * nn[1] * nn[2], -1), gl(ng[0] * ng[1] * ng[2], -1);
+            vector<int> layout(nn[0] * nn[1] * nn[2], -1), gl;
             array<vector<int>, 27> col;
             array<vector<Pair>, 27> read;
             nodes.resize(n);
-            e.resize(n);
+            vector<array<Edge, 3>> e(n);
+            factor.resize(n);
             inv.resize(n);
             vector<M> D(n, M::Zero());
             for (int i = 0; i < n; ++i) {
-                Index g;
-                for (int d = 0; d < 3; ++d)
-                    g[d] = min(ng[d] - 1, a[i][d] / width);
                 layout[off(a[i], nn)] = i;
                 col[color(a[i])].push_back(i);
-                int& k = gl[off(g, ng)];
-                if (k < 0) {
-                    k = groups.size();
-                    groups.emplace_back();
-                    groups.back().cell = g;
-                }
-                groups[k].nodes.push_back(i);
             }
             for (int i : layout)
                 if (i >= 0)
@@ -144,6 +128,52 @@ namespace thermo::detail {
                             }
                     }
                 }
+            // Keep the branch's more conservative nodal coarsening on directions
+            // in which parity-matched operator diagonal blocks change markedly.
+            // No material labels, material comparisons, or geometric length are read.
+            std::array<double, 3> rough {};
+            std::vector<double> distance;
+            distance.reserve(n);
+            for (int d = 0; d < 3; d++) {
+                distance.clear();
+                for (int i : order) {
+                    auto b = a[i];
+                    b[d] += 2;
+                    if (!clip(b, nn))
+                        continue;
+                    int j = layout[off(b, nn)];
+                    if (j < 0)
+                        continue;
+                    const double norm = D[i].norm() + D[j].norm();
+                    if (norm > 0)
+                        distance.push_back((D[i] - D[j]).norm() / norm);
+                }
+                if (!distance.empty()) {
+                    auto q = distance.begin() + 9 * distance.size() / 10;
+                    std::nth_element(distance.begin(), q, distance.end());
+                    rough[d] = *q;
+                }
+            }
+            vector<double>().swap(distance);
+            const double floor = *min_element(rough.begin(), rough.end());
+            Index width;
+            for (int d = 0; d < 3; d++) {
+                width[d] = rough[d] > max(.16, 2. * floor) ? 2 : 3;
+                ng[d] = max(1, nn[d] / width[d]);
+            }
+            gl.assign(ng[0] * ng[1] * ng[2], -1);
+            for (int i = 0; i < n; i++) {
+                Index g;
+                for (int d = 0; d < 3; d++)
+                    g[d] = min(ng[d] - 1, a[i][d] / width[d]);
+                int& id = gl[off(g, ng)];
+                if (id < 0) {
+                    id = groups.size();
+                    groups.emplace_back();
+                    groups.back().cell = g;
+                }
+                groups[id].nodes.push_back(i);
+            }
             for (int i : order) {
                 M h = .5 * (D[i] + D[i].transpose());
                 for (int k = 0; k < 3; k++)
@@ -156,11 +186,30 @@ namespace thermo::detail {
                 for (int k = 0; k < 3; k++)
                     if (!free[i][k])
                         m.row(k).setZero(), m.col(k).setZero();
-                inv[i] = m.cast<float>();
-                for (auto& ed : e[i])
-                    if (ed.lo >= 0)
-                        ed.L = (ed.L * inv[ed.lo]).eval();
+                double best = 0;
+                M reduction = M::Zero();
+                for (const auto& ed : e[i])
+                    if (ed.lo >= 0) {
+                        M Aij = ed.L.cast<double>(), B = Aij * D[ed.lo], R = B * Aij.transpose();
+                        double score = (m * R).trace();
+                        if (score > best) {
+                            best = score;
+                            factor[i].lo = ed.lo;
+                            factor[i].L = B.cast<float>();
+                            reduction = R;
+                        }
+                    }
+                D[i] = m; // predecessor diagonal inverses only; not a global sparse matrix
+                Eigen::LLT<M> sl(h - reduction);
+                if (sl.info() != Eigen::Success)
+                    throw runtime_error("fine aFSAI principal block not SPD");
+                M sc = sl.solve(M::Identity());
+                for (int k = 0; k < 3; k++)
+                    if (!free[i][k])
+                        sc.row(k).setZero(), sc.col(k).setZero();
+                inv[i] = sc.cast<float>();
             }
+            decltype(e)().swap(e);
             vector<M>().swap(D);
             for (auto& v : read)
                 vector<Pair>().swap(v);
