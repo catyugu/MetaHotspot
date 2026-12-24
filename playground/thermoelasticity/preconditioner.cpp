@@ -139,7 +139,7 @@ namespace thermo::detail {
             }
             return y/s.count;
         }
-        // N = W L D^-1 for the strictly lower axial stencil. Apply
+        // N = L D^-1 for the strictly lower axial stencil. Apply
         // b - N x or its transpose counterpart, with distinct input and output.
         template<bool transpose>
         void sweep(const Field& b, const Field& x, Field& out) const {
@@ -262,6 +262,7 @@ namespace thermo::detail {
         }
 
         Mul stiffness;
+        double q2_omega = 0.8;
         FreeMask active;
         mutable Field residual, correction;
         Data(const std::vector<Vec>& p,const std::vector<Index>& a,Index nn,const FreeMask& free,
@@ -270,6 +271,12 @@ namespace thermo::detail {
         {
             using namespace std;
             const int n=p.size();
+            if (const char* value = std::getenv("Q2_OMEGA")) {
+                char* end = nullptr;
+                q2_omega = std::strtod(value, &end);
+                if (*end || !(q2_omega > 0 && std::isfinite(q2_omega)))
+                    throw invalid_argument("Q2_OMEGA must be finite and positive");
+            }
             if(coarsest_dofs<1)throw invalid_argument("coarsest_dofs must be positive");
             layout.assign(nn[0]*nn[1]*nn[2],-1);
             for(int i=0;i<n;++i)layout[off(a[i],nn)]=i;
@@ -303,16 +310,10 @@ namespace thermo::detail {
                         m.row(k).setZero(), m.col(k).setZero();
                 D[i] = m;
                 inv[i] = m.cast<float>();
-                // RMS coupling of this block row in diagonal energy coordinates.
-                double strength = 0;
-                for (const auto& ed : e[i])
-                    if (ed.lo >= 0)
-                        strength += ((ed.L * D[ed.lo]) * (m * ed.L).transpose()).trace();
-                const double weight = 1 + std::sqrt(std::max(0.0, strength) / 3.0);
                 for (int d = 0; d < 3; ++d) {
                     const auto& ed = e[i][d];
                     if (ed.lo >= 0) {
-                        factor[i][d] = {ed.lo, (weight * (ed.L * D[ed.lo])).cast<float>()};
+                        factor[i][d] = {ed.lo, (ed.L * D[ed.lo]).cast<float>()};
                         child[ed.lo][d] = i;
                     }
                 }
@@ -414,13 +415,12 @@ namespace thermo::detail {
         }
         void smooth(const Field& r, Field& z) const {
             // Damped symmetric Q2 relaxation, T = I - N + N^2.
-            constexpr double damping = 0.5;
             sweep<false>(r, r, tmp);
             sweep<false>(r, tmp, work);
             #pragma omp parallel for schedule(static)
             for (int i = 0; i < int(r.size()); ++i) {
                 Eigen::Map<V> y(work[i].data());
-                y = (damping * inv[i].cast<double>() * y).eval();
+                y = (q2_omega * inv[i].cast<double>() * y).eval();
             }
             sweep<true>(work, work, tmp);
             sweep<true>(work, tmp, z);
