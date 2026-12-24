@@ -33,9 +33,9 @@ namespace thermo::detail {
             std::vector<int> ptr;
         };
         std::vector<F> inv;
-        std::vector<Edge> factor;
+        std::vector<std::array<Edge,3>> factor;
         std::vector<std::array<int,3>> child;
-        mutable Field work;
+        mutable Field work, tmp;
         std::vector<Vertex> vertices;
         std::vector<Stencil> stencils;
         std::vector<int> layout;
@@ -141,15 +141,25 @@ namespace thermo::detail {
             }
             return y/s.count;
         }
-        void smooth(const Field& r, Field& z) const
-        {
-#pragma omp parallel for schedule(static)
-            for (int i = 0; i < int(r.size()); ++i) {
-                V t = Eigen::Map<const V>(r[i].data());
-                const auto& b = factor[i];
-                if (b.lo >= 0)
-                    t.noalias() -= b.L.cast<double>() * Eigen::Map<const V>(r[b.lo].data());
-                Eigen::Map<V>(z[i].data()) = inv[i].cast<double>() * t;
+        // N = L D^-1 for the strictly lower axial stencil. Apply
+        // b - N x or its transpose counterpart, with distinct input and output.
+        template<bool transpose>
+        void sweep(const Field& b, const Field& x, Field& out) const {
+            #pragma omp parallel for schedule(static)
+            for (int i = 0; i < int(b.size()); ++i) {
+                V t = Eigen::Map<const V>(b[i].data());
+                for (int d = 0; d < 3; ++d) {
+                    if constexpr (transpose) {
+                        int j = child[i][d];
+                        if (j >= 0)
+                            t.noalias() -= factor[j][d].L.cast<double>().transpose() * Eigen::Map<const V>(x[j].data());
+                    } else {
+                        const auto& e = factor[i][d];
+                        if (e.lo >= 0)
+                            t.noalias() -= e.L.cast<double>() * Eigen::Map<const V>(x[e.lo].data());
+                    }
+                }
+                Eigen::Map<V>(out[i].data()) = t;
             }
         }
         Data(const std::vector<Vec>& p,const std::vector<Index>& a,Index nn,const FreeMask& free,
@@ -160,7 +170,7 @@ namespace thermo::detail {
             if(coarsest_dofs<1)throw invalid_argument("coarsest_dofs must be positive");
             layout.assign(nn[0]*nn[1]*nn[2],-1);
             for(int i=0;i<n;++i)layout[off(a[i],nn)]=i;
-            work.resize(n);factor.resize(n);inv.resize(n);
+            work.resize(n); tmp.resize(n); factor.resize(n); inv.resize(n);
             {
                 vector<int> order;for(int i:layout)if(i>=0)order.push_back(i);
                 struct Coupling { int lo=-1; M L=M::Zero(); };
@@ -175,6 +185,7 @@ namespace thermo::detail {
                     else e[hi][d].L(r,c)+=b[r][c];
                 }
             });
+            child.resize(n, {-1, -1, -1});
             for (int i : order) {
                 M h = .5 * (D[i] + D[i].transpose());
                 for (int k = 0; k < 3; k++)
@@ -187,39 +198,16 @@ namespace thermo::detail {
                 for (int k = 0; k < 3; k++)
                     if (!free[i][k])
                         m.row(k).setZero(), m.col(k).setZero();
-                double best = 0;
-                M reduction = M::Zero();
-                for (const auto& ed : e[i])
+                D[i] = m;
+                inv[i] = m.cast<float>();
+                for (int d = 0; d < 3; ++d) {
+                    const auto& ed = e[i][d];
                     if (ed.lo >= 0) {
-                        M Aij = ed.L, B = Aij * D[ed.lo], R = B * Aij.transpose();
-                        double score = (m * R).trace();
-                        if (score > best) {
-                            best = score;
-                            factor[i].lo = ed.lo;
-                            factor[i].L = B.cast<float>();
-                            reduction = R;
-                        }
+                        factor[i][d] = {ed.lo, (ed.L * D[ed.lo]).cast<float>()};
+                        child[ed.lo][d] = i;
                     }
-                D[i] = m; // predecessor diagonal inverses only; not a global sparse matrix
-                Eigen::LLT<M> sl(h - reduction);
-                if (sl.info() != Eigen::Success)
-                    throw runtime_error("fine aFSAI principal block not SPD");
-                M sc = sl.solve(M::Identity());
-                for (int k = 0; k < 3; k++)
-                    if (!free[i][k])
-                        sc.row(k).setZero(), sc.col(k).setZero();
-                inv[i] = sc.cast<float>();
-            }
-            decltype(e)().swap(e);
-            child.resize(n, {-1, -1, -1});
-            for (int i : order)
-                if (factor[i].lo >= 0) {
-                    for (int& j : child[factor[i].lo])
-                        if (j < 0) {
-                            j = i;
-                            break;
-                        }
                 }
+            }
             vector<M>().swap(D);
             }
             Index coarse{(nn[0]+1)/2,(nn[1]+1)/2,(nn[2]+1)/2};
@@ -353,12 +341,21 @@ namespace thermo::detail {
             if(chol.info()!=Eigen::Success||(chol.vectorD().array()<=0).any())throw runtime_error("coarsest not SPD");
         }
         void apply(const Field& r,Field& z) const{
-            EV q=cycle(0,restrict(r));auto& y=work;smooth(r,y);
+            EV q = cycle(0, restrict(r));
+            // T = I - N + N^2. The fine correction is T^t D^-1 T / 2.
+            sweep<false>(r, r, tmp);
+            sweep<false>(r, tmp, work);
             #pragma omp parallel for schedule(static)
-            for(int i=0;i<int(r.size());++i){
-                V v=Eigen::Map<const V>(y[i].data());
-                for(int k:child[i]){if(k<0)break;v.noalias()-=factor[k].L.cast<double>().transpose()*Eigen::Map<const V>(y[k].data());}
-                v.noalias()+=prolong_node(i,q);Eigen::Map<V>(z[i].data())=v;
+            for (int i = 0; i < int(r.size()); ++i) {
+                Eigen::Map<V> y(work[i].data());
+                y = (inv[i].cast<double>() * y).eval();
+            }
+            sweep<true>(work, work, tmp);
+            sweep<true>(work, tmp, z);
+            #pragma omp parallel for schedule(static)
+            for (int i = 0; i < int(r.size()); ++i) {
+                Eigen::Map<V> v(z[i].data());
+                v = 0.5 * v + prolong_node(i, q);
             }
         }
     };
