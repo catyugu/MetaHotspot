@@ -165,13 +165,69 @@ namespace thermo {
             vector<Cell> data;
             detail::FreeMask active;
             array<Local, 27> gradients;
+            // Interpolate to the tensor Gauss grid, then differentiate there.
+            // The return path applies the exact transpose in reverse order.
+            template<int stride, bool transpose, bool derivative>
+            static void transform(const Local& src, Local& dst)
+            {
+                constexpr double h = 0.3872983346207417; // sqrt(0.15)
+                constexpr double a = 0.3 + h, b = 0.3 - h, d = 0.5 / h;
+                for (int i = 0; i < 27; i += 3 * stride)
+                    for (int j = i; j < i + stride; ++j)
+                        for (int c = 0; c < 3; ++c) {
+                            double x = src[j][c], y = src[j + stride][c], z = src[j + 2 * stride][c];
+                            auto& l = dst[j][c];
+                            auto& m = dst[j + stride][c];
+                            auto& r = dst[j + 2 * stride][c];
+                            if constexpr (derivative && transpose) {
+                                l = d * (-3*x - y + z);
+                                m = 4*d * (x - z);
+                                r = d * (-x + y + 3*z);
+                            } else if constexpr (derivative) {
+                                l = d * (-3*x + 4*y - z);
+                                m = d * (z - x);
+                                r = d * (x - 4*y + 3*z);
+                            } else {
+                                l = a*x + b*z;
+                                r = b*x + a*z;
+                                m = y;
+                                if constexpr (transpose)
+                                    m += 0.4 * (x + z);
+                                else {
+                                    l += 0.4*y;
+                                    r += 0.4*y;
+                                }
+                            }
+                        }
+            }
+
             void apply_cell(const Cell& cell, const Local& local, Local& f) const
             {
+                Local tmp, u, x, y, z;
+                transform<1,false,false>(local, tmp);
+                transform<3,false,false>(tmp, f);
+                transform<9,false,false>(f, u);
+                transform<1,false,true>(u, x);
+                transform<3,false,true>(u, y);
+                transform<9,false,true>(u, z);
+                auto [a,b,c] = cell.inv;
                 for (int q = 0; q < 27; ++q) {
-                    const auto& g = gradients[q];
-                    auto s = multiply(cell.weighted[q], strain(local, g, cell.inv));
-                    scatter_stress(f, g, s, cell.inv);
+                    auto [xx,yy,zz,yz,xz,xy] = multiply(cell.weighted[q],
+                        {a*x[q][0], b*y[q][1], c*z[q][2], c*z[q][1]+b*y[q][2],
+                         c*z[q][0]+a*x[q][2], b*y[q][0]+a*x[q][1]});
+                    x[q] = {a*xx,a*xy,a*xz};
+                    y[q] = {b*xy,b*yy,b*yz};
+                    z[q] = {c*xz,c*yz,c*zz};
                 }
+                transform<1,true,true>(x, tmp);
+                transform<3,true,true>(y, f);
+                transform<9,true,true>(z, u);
+                for (int q = 0; q < 27; ++q)
+                    for (int j = 0; j < 3; ++j)
+                        u[q][j] += tmp[q][j] + f[q][j];
+                transform<9,true,false>(u, tmp);
+                transform<3,true,false>(tmp, u);
+                transform<1,true,false>(u, f);
             }
             // Exact Q1 Galerkin integrals on the original Q2 Gauss rule and constitutive data.
             // The local 24x24 work array is only a per-thread quadrature accumulator, never stored across cells.
