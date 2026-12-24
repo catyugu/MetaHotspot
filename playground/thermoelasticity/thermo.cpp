@@ -175,63 +175,79 @@ namespace thermo {
             }
             // Exact Q1 Galerkin integrals on the original Q2 Gauss rule and constitutive data.
             // The local 24x24 work array is only a per-thread quadrature accumulator, never stored across cells.
-            void q1_blocks(const Result& result, const array<vector<int>,8>& colors, const detail::Q1Emit& emit) const
+            void q1_blocks(const Result& result, const array<vector<int>, 8>& colors, const detail::Q1Emit& emit) const
             {
-                constexpr int v[3][3]={{0,5,4},{5,1,3},{4,3,2}};
-                array<array<Vec,8>,27> ref;
-                for(int q=0;q<27;++q) {
-                    auto a=digit(q);
-                    Vec x{0.5+sqrt(.15)*(a[0]-1),0.5+sqrt(.15)*(a[1]-1),0.5+sqrt(.15)*(a[2]-1)};
-                    for(int n=0;n<8;++n) {
-                        Vec f,d;for(int i=0;i<3;++i){bool b=(n>>i)&1; f[i]=b?x[i]:1-x[i]; d[i]=b?1.:-1.;}
-                        ref[q][n]={d[0]*f[1]*f[2],f[0]*d[1]*f[2],f[0]*f[1]*d[2]};
+                constexpr int v[3][3] = {{0, 5, 4}, {5, 1, 3}, {4, 3, 2}};
+                array<array<Vec, 8>, 27> ref;
+                for (int q = 0; q < 27; ++q) {
+                    auto a = digit(q);
+                    Vec x {0.5 + sqrt(.15) * (a[0] - 1), 0.5 + sqrt(.15) * (a[1] - 1), 0.5 + sqrt(.15) * (a[2] - 1)};
+                    for (int n = 0; n < 8; ++n) {
+                        Vec f, d;
+                        for (int i = 0; i < 3; ++i) {
+                            bool b = (n >> i) & 1;
+                            f[i] = b ? x[i] : 1 - x[i];
+                            d[i] = b ? 1. : -1.;
+                        }
+                        ref[q][n] = {d[0] * f[1] * f[2], f[0] * d[1] * f[2], f[0] * f[1] * d[2]};
                     }
                 }
-                #pragma omp parallel
+#pragma omp parallel
                 {
-                    for(const auto& group:colors) {
-                        #pragma omp for schedule(static)
-                        for(int l=0;l<int(group.size());++l) {
-                            int k=group[l]; const auto& cell=data[k]; const auto& e=result.elements[k];
-                            int ids[8];for(int a=0;a<8;++a)ids[a]=e.nodes[2*(a&1)+6*((a>>1)&1)+18*(a>>2)];
-                            Eigen::Matrix<double,24,24> local=Eigen::Matrix<double,24,24>::Zero();
-                            Eigen::Matrix<double,6,24> b;
-                            for(int q=0;q<27;++q) {
+                    for (const auto& group : colors) {
+#pragma omp for schedule(static)
+                        for (int l = 0; l < int(group.size()); ++l) {
+                            int k = group[l];
+                            const auto& cell = data[k];
+                            const auto& e = result.elements[k];
+                            int ids[8];
+                            for (int a = 0; a < 8; ++a)
+                                ids[a] = e.nodes[2 * (a & 1) + 6 * ((a >> 1) & 1) + 18 * (a >> 2)];
+                            Eigen::Matrix<double, 24, 24> local = Eigen::Matrix<double, 24, 24>::Zero();
+                            Eigen::Matrix<double, 6, 24> b;
+                            for (int q = 0; q < 27; ++q) {
                                 b.setZero();
-                                for(int a=0;a<8;++a)for(int i=0;i<3;++i)for(int j=0;j<3;++j)
-                                    b(v[i][j],3*a+i)=ref[q][a][j]*cell.inv[j];
-                                Eigen::Map<const Eigen::Matrix<double,6,6,Eigen::RowMajor>> c(cell.weighted[q][0].data());
-                                Eigen::Matrix<double,6,24> cb=c*b;
-                                local.noalias()+=b.transpose()*cb;
+                                for (int a = 0; a < 8; ++a)
+                                    for (int i = 0; i < 3; ++i)
+                                        for (int j = 0; j < 3; ++j)
+                                            b(v[i][j], 3 * a + i) = ref[q][a][j] * cell.inv[j];
+                                Eigen::Map<const Eigen::Matrix<double, 6, 6, Eigen::RowMajor>> c(
+                                    cell.weighted[q][0].data());
+                                Eigen::Matrix<double, 6, 24> cb = c * b;
+                                local.noalias() += b.transpose() * cb;
                             }
-                            for(int i=0;i<8;++i)for(int j=0;j<=i;++j) {
-                                array<Vec,3> block;
-                                for(int a=0;a<3;++a)for(int b=0;b<3;++b)
-                                    block[a][b]=.5*(local(3*i+a,3*j+b)+local(3*j+b,3*i+a));
-                                emit(ids[i],ids[j],block);
-                            }
+                            for (int i = 0; i < 8; ++i)
+                                for (int j = 0; j <= i; ++j) {
+                                    array<Vec, 3> block;
+                                    for (int a = 0; a < 3; ++a)
+                                        for (int b = 0; b < 3; ++b)
+                                            block[a][b]
+                                                = .5 * (local(3 * i + a, 3 * j + b) + local(3 * j + b, 3 * i + a));
+                                    emit(ids[i], ids[j], block);
+                                }
                         }
                     }
                 }
             }
             // Each axial edge has exactly one endpoint at the midpoint along its axis.
             // Accumulate it once per cell. Same-color cells share no nodes.
-            void fine_blocks(const Result& result, const array<vector<int>,8>& colors, const detail::Emit& emit) const
+            void fine_blocks(const Result& result, const array<vector<int>, 8>& colors, const detail::Emit& emit) const
             {
-                for(const auto& group:colors){
-                    #pragma omp parallel for schedule(static)
-                    for(int k0=0;k0<int(group.size());++k0){
-                        int k=group[k0];
-                        const auto& cell=data[k];
-                        const auto& nodes=result.elements[k].nodes;
-                        for(int a=0;a<27;++a){
-                            std::array<Vec,3> block[4]{};
-                            int pick[4]={a},count=1;
-                            for(int d:{1,3,9}){
-                                int digit=a/d%3;
-                                if(digit!=1)pick[count++]=a+(1-digit)*d;
+                for (const auto& group : colors) {
+#pragma omp parallel for schedule(static)
+                    for (int k0 = 0; k0 < int(group.size()); ++k0) {
+                        int k = group[k0];
+                        const auto& cell = data[k];
+                        const auto& nodes = result.elements[k].nodes;
+                        for (int a = 0; a < 27; ++a) {
+                            std::array<Vec, 3> block[4] {};
+                            int pick[4] = {a}, count = 1;
+                            for (int d : {1, 3, 9}) {
+                                int digit = a / d % 3;
+                                if (digit != 1)
+                                    pick[count++] = a + (1 - digit) * d;
                             }
-                            for(int component=0;component<3;++component){
+                            for (int component = 0; component < 3; ++component) {
                                 Vec accum[4] {};
                                 for (int q = 0; q < 27; ++q) {
                                     const auto& g = gradients[q];
@@ -249,12 +265,18 @@ namespace thermo {
                                         accum[j][2] += xz * X + yz * Y + zz * Z;
                                     }
                                 }
-                                for(int j=0;j<count;++j)
-                                    for(int v=0;v<3;++v)block[j][v][component]=accum[j][v];
+                                for (int j = 0; j < count; ++j)
+                                    for (int v = 0; v < 3; ++v)
+                                        block[j][v][component] = accum[j][v];
                             }
-                            for(int j=0;j<count;++j){
-                                int delta=abs(pick[j]-a);
-                                emit(nodes[pick[j]],nodes[a],j==0?-1:delta==1?0:delta==3?1:2,block[j]);
+                            for (int j = 0; j < count; ++j) {
+                                int delta = abs(pick[j] - a);
+                                emit(nodes[pick[j]], nodes[a],
+                                    j == 0           ? -1
+                                        : delta == 1 ? 0
+                                        : delta == 3 ? 1
+                                                     : 2,
+                                    block[j]);
                             }
                         }
                     }
@@ -433,10 +455,11 @@ namespace thermo {
         sys.setup(model);
         auto& result = sys.result;
         auto& u = result.displacement;
-        detail::Preconditioner preconditioner(result.points, sys.logical, sys.fine, sys.active,
+        detail::Preconditioner preconditioner(
+            result.points, sys.logical, sys.fine, sys.active,
             [&](const Field& x, Field& y) { sys.Kernel::apply(result, sys.colors, x, y); },
-            [&](const detail::Emit& f){sys.fine_blocks(result,sys.colors,f);},
-            [&](const detail::Q1Emit& f){sys.q1_blocks(result,sys.colors,f);},coarsest_dofs);
+            [&](const detail::Emit& f) { sys.fine_blocks(result, sys.colors, f); },
+            [&](const detail::Q1Emit& f) { sys.q1_blocks(result, sys.colors, f); }, coarsest_dofs);
         auto ready = Clock::now();
         result.setup_seconds = chrono::duration<double>(ready - start).count();
         Field r(u.size()), p(u.size()), ap(u.size()), z(u.size());

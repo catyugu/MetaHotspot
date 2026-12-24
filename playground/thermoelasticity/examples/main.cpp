@@ -10,8 +10,8 @@ try {
         auto r = solve(model, 1e-9);
         write_vtu(name + ".vtu", model, r);
         std::cout << name << ".vtu  cells=" << r.elements.size() << "  free_dofs=" << r.free_dofs
-                  << "  PCG=" << r.iterations << "  residual=" << r.residual
-                  << "  warpage_um=" << warpage(model, r) << '\n';
+                  << "  PCG=" << r.iterations << "  residual=" << r.residual << "  warpage_um=" << warpage(model, r)
+                  << '\n';
     };
     if (argc == 1)
         for (auto name : {"plate", "package"})
