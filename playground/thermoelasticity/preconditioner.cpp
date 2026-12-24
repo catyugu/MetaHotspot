@@ -6,11 +6,55 @@
 #include <functional>
 #include <map>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 namespace thermo::detail {
+    // Minimize group count plus loss from merging across a Q2 period.
+    // Check the other phase on the better of the two sides. An exterior
+    // face has no additional overlap. Reflecting the axis preserves costs.
+    static int partition_axis(const std::vector<double>& q, std::vector<int>& label)
+    {
+        using namespace std;
+        const int n = q.size();
+        vector<double> best(n + 1, INFINITY);
+        vector<int> next(n);
+        best[n] = 0;
+        // One Q2 period can end at a boundary with one extra node.
+        auto loss = [&](int i) {
+            double left = i > 0 ? q[i - 1] : 0, right = i + 3 < n ? q[i + 1] : 0;
+            double u = max(q[i], min(left, right));
+            return u >= 1 ? INFINITY : -log1p(-u);
+        };
+        for (int i = n - 2; i >= 0; --i) {
+            best[i] = 1 + best[i + 2];
+            next[i] = i + 2;
+            if (i + 3 > n)
+                continue;
+            double three = 1 + loss(i) + best[i + 3];
+            if (i + 3 == n || three < best[i]) {
+                best[i] = three;
+                next[i] = i + 3;
+            }
+            if (i + 4 <= n && (i == 0 || i + 4 == n)) {
+                double four = 1 + loss(i) + loss(i + 1) + best[i + 4];
+                if (four < best[i]) {
+                    best[i] = four;
+                    next[i] = i + 4;
+                }
+            }
+        }
+        label.resize(n);
+        if (n == 1)
+            next[0] = 1;
+        int ng = 0;
+        for (int i = 0; i < n; i = next[i])
+            fill(label.begin() + i, label.begin() + next[i], ng++);
+        return ng;
+    }
+
     using Field = std::vector<Vec>;
     struct Preconditioner::Data {
-        using Mul = std::function<void(const Field&, Field&, int)>;
+        using Mul = std::function<void(const Field&, Field&)>;
         using V = Eigen::Vector3d;
         using M = Eigen::Matrix3d;
         using F = Eigen::Matrix3f;
@@ -38,28 +82,57 @@ namespace thermo::detail {
         std::vector<Node> nodes;
         std::vector<Group> groups;
         int nc = 0;
-        Eigen::SimplicialLDLT<S> chol;
+        struct Factor : Eigen::SimplicialLDLT<S> {
+            Eigen::Index entries() const { return m_matrix.nonZeros() + rows(); }
+        } chol;
         using R = Eigen::SparseMatrix<double, Eigen::RowMajor>;
         R fa;
         S p2;
+        struct Level {
+            S A, P;
+            std::vector<Group> blocks;
+            std::vector<Eigen::MatrixXd> D;
+        };
+        std::vector<Level> levels;
+        EV cycle(int l, const EV& b) const
+        {
+            if (l == int(levels.size()))
+                return chol.solve(b);
+            auto& h = levels[l];
+            EV x = EV::Zero(b.size()), r = b;
+            auto sweep = [&](bool rev) {
+                for (int t = 0; t < int(h.blocks.size()); ++t) {
+                    int i = rev ? h.blocks.size() - 1 - t : t;
+                    auto& g = h.blocks[i];
+                    EV d = h.D[i] * r.segment(g.off, g.k);
+                    x.segment(g.off, g.k) += d;
+                    for (int j = 0; j < g.k; ++j)
+                        for (S::InnerIterator it(h.A, g.off + j); it; ++it)
+                            r[it.row()] -= it.value() * d[j];
+                }
+            };
+
+            sweep(false);
+            x += h.P * cycle(l + 1, h.P.transpose() * r);
+            r = b - h.A * x;
+            sweep(true);
+            return x;
+        }
+        std::vector<std::array<int, 3>> child;
+        mutable Field work;
         void smooth(const Field& r, Field& z) const
         {
-            for (int i : order) {
+#pragma omp parallel for schedule(static)
+            for (int i = 0; i < int(r.size()); ++i) {
                 V t = Eigen::Map<const V>(r[i].data());
                 const auto& b = factor[i];
                 if (b.lo >= 0)
                     t.noalias() -= b.L.cast<double>() * Eigen::Map<const V>(r[b.lo].data());
                 Eigen::Map<V>(z[i].data()) = inv[i].cast<double>() * t;
             }
-            // Earlier rows have already propagated their own (unchanged) intermediate.
-            for (int i : order) {
-                const auto& b = factor[i];
-                if (b.lo >= 0)
-                    Eigen::Map<V>(z[b.lo].data()).noalias()
-                        -= b.L.cast<double>().transpose() * Eigen::Map<const V>(z[i].data());
-            }
         }
-        Data(const std::vector<Vec>& p, const std::vector<Index>& a, Index nn, const FreeMask& free, const Mul& A)
+        Data(const std::vector<Vec>& p, const std::vector<Index>& a, Index nn, const FreeMask& free,
+            const Blocks& blocks, const Mul& A)
         {
             using namespace std;
             const int n = p.size();
@@ -71,10 +144,8 @@ namespace thermo::detail {
                         return false;
                 return true;
             };
-            auto color = [](Index a) { return a[0] % 3 + 3 * (a[1] % 3 + 3 * (a[2] % 3)); };
             vector<int> layout(nn[0] * nn[1] * nn[2], -1), gl;
-            array<vector<int>, 27> col;
-            array<vector<Pair>, 27> read;
+            work.resize(n);
             nodes.resize(n);
             vector<array<Edge, 3>> e(n);
             factor.resize(n);
@@ -82,60 +153,28 @@ namespace thermo::detail {
             vector<M> D(n, M::Zero());
             for (int i = 0; i < n; ++i) {
                 layout[off(a[i], nn)] = i;
-                col[color(a[i])].push_back(i);
             }
             for (int i : layout)
                 if (i >= 0)
                     order.push_back(i);
-            for (int i = 0; i < n; i++)
-                for (int d = 0; d < 3; ++d)
-                    if (a[i][d] % 2)
-                        for (int t : {-1, 1}) {
-                            auto b = a[i];
-                            b[d] += t;
-                            if (!clip(b, nn))
-                                continue;
-                            int j = layout[off(b, nn)];
-                            if (j < 0)
-                                continue;
-                            int hi = t > 0 ? j : i, lo = t > 0 ? i : j;
-                            e[hi][d].lo = lo;
-                            read[color(b)].push_back({i, hi, d});
+            blocks([&](int i, int j, int d, const array<Vec, 3>& B) {
+                if (i != j)
+                    e[i][d].lo = j;
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        if (free[i][r] && free[j][c]) {
+                            if (i == j)
+                                D[i](r, c) += B[r][c];
+                            else
+                                e[i][d].L(r, c) += float(B[r][c]);
                         }
+            });
             Field x(n), y(n);
-            for (int c = 0; c < 27; c++)
-                for (int k = 0; k < 3; k++) {
-                    fill(x.begin(), x.end(), Vec {});
-                    for (int i : col[c])
-                        if (free[i][k])
-                            x[i][k] = 1;
-                    A(x, y, k);
-                    for (int i : col[c])
-                        for (int v = 0; v < 3; v++)
-                            if (free[i][v] && free[i][k])
-                                D[i](v, k) = y[i][v];
-                    for (auto [row, hi, d] : read[c]) {
-                        auto& edge = e[hi][d];
-                        int j = hi == row ? edge.lo : hi;
-                        if (!free[j][k])
-                            continue;
-                        for (int v = 0; v < 3; v++)
-                            if (free[row][v]) {
-                                if (hi == row)
-                                    edge.L(v, k) = y[row][v];
-                                else
-                                    edge.L(k, v) = y[row][v];
-                            }
-                    }
-                }
-            // Keep the branch's more conservative nodal coarsening on directions
-            // in which parity-matched operator diagonal blocks change markedly.
-            // No material labels, material comparisons, or geometric length are read.
-            std::array<double, 3> rough {};
-            std::vector<double> distance;
-            distance.reserve(n);
-            for (int d = 0; d < 3; d++) {
-                distance.clear();
+            array<vector<int>, 3> label;
+            for (int d = 0; d < 3; ++d) {
+                int N = nn[d];
+                vector<double> cost(N), count(N);
+
                 for (int i : order) {
                     auto b = a[i];
                     b[d] += 2;
@@ -144,28 +183,22 @@ namespace thermo::detail {
                     int j = layout[off(b, nn)];
                     if (j < 0)
                         continue;
-                    const double norm = D[i].norm() + D[j].norm();
-                    if (norm > 0)
-                        distance.push_back((D[i] - D[j]).norm() / norm);
+                    double q = D[i].squaredNorm() + D[j].squaredNorm();
+                    if (q > 0) {
+                        cost[a[i][d]] += (D[i] - D[j]).squaredNorm() / q;
+                        count[a[i][d]]++;
+                    }
                 }
-                if (!distance.empty()) {
-                    auto q = distance.begin() + 9 * distance.size() / 10;
-                    std::nth_element(distance.begin(), q, distance.end());
-                    rough[d] = *q;
-                }
-            }
-            vector<double>().swap(distance);
-            const double floor = *min_element(rough.begin(), rough.end());
-            Index width;
-            for (int d = 0; d < 3; d++) {
-                width[d] = rough[d] > max(.16, 2. * floor) ? 2 : 3;
-                ng[d] = max(1, nn[d] / width[d]);
+                for (int t = 0; t < N; ++t)
+                    if (count[t])
+                        cost[t] /= count[t];
+                ng[d] = partition_axis(cost, label[d]);
             }
             gl.assign(ng[0] * ng[1] * ng[2], -1);
             for (int i = 0; i < n; i++) {
                 Index g;
                 for (int d = 0; d < 3; d++)
-                    g[d] = min(ng[d] - 1, a[i][d] / width[d]);
+                    g[d] = label[d][a[i][d]];
                 int& id = gl[off(g, ng)];
                 if (id < 0) {
                     id = groups.size();
@@ -210,9 +243,16 @@ namespace thermo::detail {
                 inv[i] = sc.cast<float>();
             }
             decltype(e)().swap(e);
+            child.resize(n, {-1, -1, -1});
+            for (int i : order)
+                if (factor[i].lo >= 0) {
+                    for (int& j : child[factor[i].lo])
+                        if (j < 0) {
+                            j = i;
+                            break;
+                        }
+                }
             vector<M>().swap(D);
-            for (auto& v : read)
-                vector<Pair>().swap(v);
             for (auto& g : groups) {
                 V mean = V::Zero();
                 for (int i : g.nodes)
@@ -252,7 +292,7 @@ namespace thermo::detail {
                     double n1 = 0;
                     for (int i : g.nodes)
                         n1 += nodes[i].w.col(m).squaredNorm();
-                    if (n1 <= 1e-10 * n0)
+                    if (n1 <= Eigen::NumTraits<float>::epsilon() * Eigen::NumTraits<float>::epsilon() * n0)
                         continue;
                     for (int i : g.nodes)
                         nodes[i].w.col(k) = (nodes[i].w.col(m) / float(std::sqrt(n1))).eval();
@@ -321,7 +361,7 @@ namespace thermo::detail {
                             if (k < groups[j].k)
                                 for (int i : groups[j].nodes)
                                     Eigen::Map<V>(x[i].data()) = nodes[i].w.col(k).cast<double>();
-                        A(x, y, -1);
+                        A(x, y);
                         restrict(y, b);
                         for (int j : sets[c]) {
                             auto& g = groups[j];
@@ -380,9 +420,7 @@ namespace thermo::detail {
             }
             H.makeCompressed();
             H.data().squeeze();
-            // Drop values at the scale of roundoff from subtractive reconstruction.
             EV dd = H.diagonal().array().sqrt();
-            H.prune([&](int i, int j, double x) { return i == j || std::abs(x) > 1e-13 * (dd[i] * dd[j]); });
             H.makeCompressed();
             Field().swap(x);
             Field().swap(y);
@@ -399,6 +437,9 @@ namespace thermo::detail {
             }
             std::vector<Eigen::Triplet<double>> ts;
             ts.reserve(6 * nc);
+
+            vector<Group> ag;
+            vector<Eigen::MatrixXd> B;
             int n2 = 0;
             for (auto& [key, jj] : ag2) {
                 Eigen::Vector3d mid = V::Zero();
@@ -434,11 +475,12 @@ namespace thermo::detail {
                     }
                     pos += g.k;
                 }
+                const auto orig = raw;
                 for (int k = 0; k < 6; k++)
                     if (raw.col(k).norm())
                         raw.col(k).normalize();
                 Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(raw);
-                qr.setThreshold(1e-6);
+
                 int rank = qr.rank();
                 Eigen::MatrixXd Q = qr.householderQ() * Eigen::MatrixXd::Identity(sz, rank);
                 pos = 0;
@@ -448,6 +490,12 @@ namespace thermo::detail {
                         for (int l = 0; l < g.k; l++)
                             ts.emplace_back(g.off + l, n2 + k, Q(pos + l, k));
                     pos += g.k;
+                }
+                {
+                    ag.push_back({key, n2, rank, {}});
+                    Eigen::MatrixXd shift = Eigen::MatrixXd::Identity(6, 6);
+                    shift.block<3, 3>(0, 3) << 0, mid[2], -mid[1], -mid[2], 0, mid[0], mid[1], -mid[0], 0;
+                    B.push_back(Q.transpose() * orig * shift);
                 }
                 n2 += rank;
             }
@@ -460,7 +508,100 @@ namespace thermo::detail {
                 h2 = p2.transpose() * t;
                 h2.makeCompressed();
             }
-            chol.compute(h2);
+            const auto budget = h2.nonZeros();
+            for (;;) {
+                chol.analyzePattern(h2);
+                if (chol.entries() <= budget)
+                    break;
+                levels.emplace_back();
+                auto& h = levels.back();
+                h.A.swap(h2);
+                h.blocks.swap(ag);
+                map<Index, vector<int>> parents;
+                for (int i = 0; i < int(h.blocks.size()); i++) {
+                    auto& g = h.blocks[i];
+
+                    Eigen::MatrixXd d = h.A.block(g.off, g.off, g.k, g.k);
+                    h.D.push_back(d.llt().solve(Eigen::MatrixXd::Identity(g.k, g.k)));
+                }
+                vector<tuple<double, int, int>> edges;
+                vector<int> own(h.A.rows());
+                for (int i = 0; i < h.blocks.size(); ++i) {
+                    auto& g = h.blocks[i];
+                    fill_n(own.begin() + g.off, g.k, i);
+                    int previous = -1;
+                    for (int c = g.off; c < g.off + g.k; c++)
+                        for (S::InnerIterator it(h.A, c); it; ++it) {
+                            if (it.row() >= g.off)
+                                continue;
+                            int j = own[it.row()];
+                            auto& b = h.blocks[j];
+                            if (c != g.off || j == previous)
+                                continue;
+                            previous = j;
+                            Eigen::MatrixXd x = h.A.block(b.off, g.off, b.k, g.k);
+                            double w = (h.D[j] * x * h.D[i] * x.transpose()).trace() / min(g.k, b.k);
+                            if (w > 0)
+                                edges.emplace_back(-w, j, i);
+                        }
+                }
+                if (edges.empty()) {
+                    h.A.swap(h2);
+                    levels.pop_back();
+                    break;
+                }
+                sort(edges.begin(), edges.end());
+                vector<bool> used(h.blocks.size());
+                for (auto [w, i, j] : edges)
+                    if (!used[i] && !used[j]) {
+                        parents[h.blocks[i].cell] = {i, j};
+                        used[i] = used[j] = true;
+                    }
+                for (int i = 0; i < used.size(); i++)
+                    if (!used[i])
+                        parents[h.blocks[i].cell] = {i};
+                vector<Eigen::MatrixXd> next;
+                int n = 0;
+                ts.clear();
+                for (auto& [key, list] : parents) {
+                    int sz = 0;
+                    for (int i : list)
+                        sz += h.blocks[i].k;
+                    Eigen::MatrixXd raw(sz, 6);
+                    int j = 0;
+                    for (int i : list) {
+                        raw.middleRows(j, B[i].rows()) = B[i];
+                        j += B[i].rows();
+                    }
+                    Eigen::MatrixXd scaled = raw;
+                    for (int k = 0; k < 6; k++)
+                        scaled.col(k).normalize();
+                    Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(scaled);
+                    int k = qr.rank();
+                    Eigen::MatrixXd Q = qr.householderQ() * Eigen::MatrixXd::Identity(sz, k);
+                    next.push_back(Q.transpose() * raw);
+                    ag.push_back({key, n, k, {}});
+                    j = 0;
+                    for (int i : list) {
+                        auto& g = h.blocks[i];
+                        for (int u = 0; u < g.k; u++, j++)
+                            for (int v = 0; v < k; v++)
+                                ts.emplace_back(g.off + u, n + v, Q(j, v));
+                    }
+                    n += k;
+                }
+                if (n >= h.A.rows()) {
+                    h.A.swap(h2);
+                    levels.pop_back();
+                    break;
+                }
+                B.swap(next);
+                h.P.resize(h.A.rows(), n);
+                h.P.setFromTriplets(ts.begin(), ts.end());
+                S tmp = h.A * h.P;
+                h2 = h.P.transpose() * tmp;
+            }
+            chol.factorize(h2);
             if (chol.info() != Eigen::Success || (chol.vectorD().array() <= 0).any())
                 throw std::runtime_error("supercoarse not SPD");
 
@@ -485,7 +626,7 @@ namespace thermo::detail {
                     double u = t.value() * invdiag[i] * invdiag[j];
                     weight[g][code(groups[h].cell, groups[g].cell)] += u * u;
                 }
-            constexpr int per = 2;
+            constexpr int per = 1;
             fa.resize(nc, nc);
             fa.reserve(Eigen::VectorXi::Constant(nc, modes * (per + 1)));
             for (int g = 0; g < int(groups.size()); g++) {
@@ -541,6 +682,7 @@ namespace thermo::detail {
         void restrict(const Field& r, EV& b) const
         {
             b.setZero();
+#pragma omp parallel for schedule(static)
             for (int j = 0; j < (int)groups.size(); j++) {
                 auto& g = groups[j];
                 auto bb = b.segment(g.off, g.k);
@@ -554,19 +696,31 @@ namespace thermo::detail {
             EV b(nc);
             restrict(r, b);
             EV bb = p2.transpose() * b;
-            EV qq = chol.solve(bb);
-            EV q = fa.transpose() * (fa * b) + p2 * qq;
-            smooth(r, z);
-            for (auto& g : groups) {
+            EV qq = cycle(0, bb);
+            EV q = (fa.transpose() * (fa * b)) + (p2 * qq);
+            auto& y = work;
+            smooth(r, y);
+#pragma omp parallel for schedule(static)
+            for (int j = 0; j < int(groups.size()); ++j) {
+                auto& g = groups[j];
                 auto t = q.segment(g.off, g.k);
-                for (int i : g.nodes)
-                    Eigen::Map<V>(z[i].data()).noalias() += nodes[i].w.leftCols(g.k).cast<double>() * t;
+                for (int i : g.nodes) {
+                    V v = Eigen::Map<const V>(y[i].data());
+                    for (int k : child[i]) {
+                        if (k < 0)
+                            break;
+                        v.noalias() -= factor[k].L.cast<double>().transpose() * Eigen::Map<const V>(y[k].data());
+                    }
+                    v.noalias() += nodes[i].w.leftCols(g.k).cast<double>() * t;
+                    Eigen::Map<V>(z[i].data()) = v;
+                }
             }
         }
     };
     Preconditioner::Preconditioner(const std::vector<Vec>& points, const std::vector<Index>& logical_nodes,
-        Index extent, const FreeMask& free, const std::function<void(const Field&, Field&, int)>& apply)
-        : data(std::make_unique<Data>(points, logical_nodes, extent, free, apply))
+        Index extent, const FreeMask& free, const Blocks& blocks,
+        const std::function<void(const Field&, Field&)>& apply)
+        : data(std::make_unique<Data>(points, logical_nodes, extent, free, blocks, apply))
     {
     }
 

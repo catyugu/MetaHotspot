@@ -164,6 +164,53 @@ namespace thermo {
             vector<Cell> data;
             detail::FreeMask active;
             array<Local, 27> gradients;
+            // Tensor product of 1D interpolation, then derivatives at Gauss points.
+            // Set D=I' I^{-1} analytically using the three equispaced Gauss nodes.
+            using Mat3 = array<Vec, 3>;
+            template <int stride, bool transpose = false>
+            static inline void along(const Mat3& m, const Local& x, Local& y)
+            {
+                for (int k = 0; k < 27; k += 3 * stride)
+                    for (int a = k; a < k + stride; ++a)
+                        for (int r = 0; r < 3; ++r) {
+                            const double b = transpose ? m[0][r] : m[r][0];
+                            const double c = transpose ? m[1][r] : m[r][1];
+                            const double d = transpose ? m[2][r] : m[r][2];
+                            for (int j = 0; j < 3; ++j)
+                                y[a + r * stride][j] = b * x[a][j] + c * x[a + stride][j] + d * x[a + 2 * stride][j];
+                        }
+            }
+            void tensor_cell(const Cell& cell, const Local& local, Local& f) const
+            {
+                const double h = sqrt(.15), a = 2 * h * h + h, b = 2 * h * h - h, c = 1 - 4 * h * h;
+                const Mat3 I = {{{a, c, b}, {0, 1, 0}, {b, c, a}}};
+                const Mat3 D = {{{-3, 4, -1}, {-1, 0, 1}, {1, -4, 3}}};
+                Local tmp, v, x, y, z;
+                along<1>(I, local, v);
+                along<3>(I, v, tmp);
+                along<9>(I, tmp, v);
+                along<1>(D, v, x);
+                along<3>(D, v, y);
+                along<9>(D, v, z);
+                const double X = cell.inv[0] / (2 * h), Y = cell.inv[1] / (2 * h), Z = cell.inv[2] / (2 * h);
+                for (int q = 0; q < 27; ++q) {
+                    Voigt strainQ {x[q][0] * X, y[q][1] * Y, z[q][2] * Z, y[q][2] * Y + z[q][1] * Z,
+                        x[q][2] * X + z[q][0] * Z, x[q][1] * X + y[q][0] * Y};
+                    auto [xx, yy, zz, yz, xz, xy] = multiply(cell.weighted[q], strainQ);
+                    x[q] = {X * xx, X * xy, X * xz};
+                    y[q] = {Y * xy, Y * yy, Y * yz};
+                    z[q] = {Z * xz, Z * yz, Z * zz};
+                }
+                along<1, true>(D, x, v);
+                along<3, true>(D, y, tmp);
+                along<9, true>(D, z, f);
+                for (int q = 0; q < 27; ++q)
+                    for (int k = 0; k < 3; ++k)
+                        v[q][k] += tmp[q][k] + f[q][k];
+                along<9, true>(I, v, tmp);
+                along<3, true>(I, tmp, v);
+                along<1, true>(I, v, f);
+            }
             void apply_cell(const Cell& cell, const Local& local, Local& f) const
             {
                 for (int q = 0; q < 27; ++q) {
@@ -172,8 +219,50 @@ namespace thermo {
                     scatter_stress(f, g, s, cell.inv);
                 }
             }
+
+            void moments(const Result& result, const detail::Emit& emit) const
+            {
+                using Block = array<Vec, 3>;
+                Block ref[27][27] {};
+                const auto quad = basis(true);
+                auto visit = [](auto fn) {
+                    for (int a = 0; a < 27; ++a) {
+                        fn(a, a, 0);
+                        for (int d = 0, stride = 1; d < 3; ++d, stride *= 3)
+                            if (a / stride % 3)
+                                fn(a, a - stride, d);
+                    }
+                };
+                visit([&](int a, int b, int) {
+                    for (auto& q : quad)
+                        for (int r = 0; r < 3; ++r)
+                            for (int s = 0; s < 3; ++s)
+                                ref[a][b][r][s] += q.weight * q.gradient[a][r] * q.gradient[b][s];
+                });
+                constexpr int voigt[3][3] = {{0, 5, 4}, {5, 1, 3}, {4, 3, 2}};
+                for (size_t k = 0; k < data.size(); ++k) {
+                    const auto& cell = data[k];
+                    auto& nodes = result.elements[k].nodes;
+                    Matrix avg {};
+                    for (auto& m : cell.weighted)
+                        for (int i = 0; i < 6; ++i)
+                            for (int j = 0; j < 6; ++j)
+                                avg[i][j] += m[i][j];
+                    visit([&](int a, int b, int d) {
+                        Block B {};
+                        for (int r = 0; r < 3; ++r)
+                            for (int s = 0; s < 3; ++s) {
+                                double w = ref[a][b][r][s] * cell.inv[r] * cell.inv[s];
+                                for (int i = 0; i < 3; ++i)
+                                    for (int j = 0; j < 3; ++j)
+                                        B[i][j] += w * avg[voigt[i][r]][voigt[j][s]];
+                            }
+                        emit(nodes[a], nodes[b], d, B);
+                    });
+                }
+            }
             void apply(const Result& result, const array<vector<int>, 8>& colors, const Field& u, Field& out,
-                int component = -1) const
+                bool direct = false) const
             {
                 fill(out.begin(), out.end(), Vec {});
                 // Same-color cells have disjoint Q2 nodes, so scatter needs no atomics.
@@ -189,42 +278,6 @@ namespace thermo {
                             int k = group[l];
                             const auto& cell = data[k];
                             const auto& nodes = result.elements[k].nodes;
-                            // A fine color occurs at most once in a Q2 cell.
-                            // Only the diagonal and adjacent axial rows are read.
-                            if (component >= 0) {
-                                int a = 0;
-                                while (a < 27 && u[nodes[a]][component] == 0)
-                                    ++a;
-                                if (a == 27)
-                                    continue;
-                                int pick[4] = {a}, count = 1;
-                                for (int d : {1, 3, 9}) {
-                                    int digit = a / d % 3;
-                                    if (digit != 1)
-                                        pick[count++] = a + (1 - digit) * d;
-                                }
-                                Vec accum[4] {};
-                                for (int q = 0; q < 27; ++q) {
-                                    const auto& g = gradients[q];
-                                    double x = g[a][0] * cell.inv[0], y = g[a][1] * cell.inv[1],
-                                           z = g[a][2] * cell.inv[2];
-                                    Voigt v = component == 0 ? Voigt {x, 0, 0, 0, z, y}
-                                        : component == 1     ? Voigt {0, y, 0, z, 0, x}
-                                                             : Voigt {0, 0, z, y, x, 0};
-                                    auto [xx, yy, zz, yz, xz, xy] = multiply(cell.weighted[q], v);
-                                    for (int j = 0; j < count; j++) {
-                                        auto& b = g[pick[j]];
-                                        double X = b[0] * cell.inv[0], Y = b[1] * cell.inv[1], Z = b[2] * cell.inv[2];
-                                        accum[j][0] += xx * X + xy * Y + xz * Z;
-                                        accum[j][1] += xy * X + yy * Y + yz * Z;
-                                        accum[j][2] += xz * X + yz * Y + zz * Z;
-                                    }
-                                }
-                                for (int j = 0; j < count; j++)
-                                    for (int d = 0; d < 3; d++)
-                                        out[nodes[pick[j]]][d] += accum[j][d];
-                                continue;
-                            }
                             Local local, f {};
                             bool nonzero = false;
                             for (int a = 0; a < 27; ++a) {
@@ -233,7 +286,10 @@ namespace thermo {
                             }
                             if (!nonzero)
                                 continue;
-                            apply_cell(cell, local, f);
+                            if (!direct)
+                                tensor_cell(cell, local, f);
+                            else
+                                apply_cell(cell, local, f);
                             for (int a = 0; a < 27; ++a)
                                 for (int j = 0; j < 3; ++j)
                                     out[nodes[a]][j] += f[a][j];
@@ -382,13 +438,14 @@ namespace thermo {
         sys.setup(model);
         auto& result = sys.result;
         auto& u = result.displacement;
-        detail::Preconditioner preconditioner(result.points, sys.logical, sys.fine, sys.active,
-            [&](const Field& x, Field& y, int component) { sys.Kernel::apply(result, sys.colors, x, y, component); });
+        detail::Preconditioner preconditioner(
+            result.points, sys.logical, sys.fine, sys.active, [&](const detail::Emit& f) { sys.moments(result, f); },
+            [&](const Field& x, Field& y) { sys.apply(x, y); });
         auto ready = Clock::now();
         result.setup_seconds = chrono::duration<double>(ready - start).count();
         Field r(u.size()), p(u.size()), ap(u.size()), z(u.size());
         auto residual = [&] {
-            sys.apply(u, ap);
+            sys.Kernel::apply(result, sys.colors, u, ap, true);
             for (size_t i = 0; i < u.size(); ++i)
                 for (int j = 0; j < 3; ++j)
                     r[i][j] = sys.active[i][j] ? sys.rhs[i][j] - ap[i][j] : 0;
