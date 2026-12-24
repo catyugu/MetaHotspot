@@ -25,8 +25,7 @@ def main():
 
     print("case,n,thread_limit,cells,free_dofs,iterations,relative_residual,"
           "setup_s,solve_s,peak_MiB,warpage_um", flush=True)
-    run("plate", 13)
-    for n in (6, 9, 12):
+    for n in (12, 17, 27):
         run("package", n)
 
 

@@ -46,7 +46,7 @@ namespace thermo::detail {
         static int off(Index a,Index n){return a[0]+n[0]*(a[1]+n[1]*a[2]);}
         static bool inside(Index a,Index n){for(int d=0;d<3;++d)if(a[d]<0||a[d]>=n[d])return false;return true;}
         static void prepare(Level& h) {
-            h.omega=getenv("SOR")?atof(getenv("SOR")):1.3;
+            h.omega=getenv("SOR")?atof(getenv("SOR")):1.;
             if(!(h.omega>0 && h.omega<2))throw std::invalid_argument("invalid omega");
             std::vector<int> end(h.A.rows());
             for(auto& g:h.blocks) {
@@ -162,9 +162,9 @@ namespace thermo::detail {
             for(int i=0;i<n;++i)layout[off(a[i],nn)]=i;
             work.resize(n);factor.resize(n);inv.resize(n);
             {
-
+                vector<int> order;for(int i:layout)if(i>=0)order.push_back(i);
                 struct Coupling { int lo=-1; M L=M::Zero(); };
-                vector<array<Coupling,3>> e(n);vector<M> D(n,M::Zero()), diag(n);
+                vector<array<Coupling,3>> e(n);vector<M> D(n,M::Zero());
             blocks([&](int i,int j,int d,const array<Vec,3>& b){
                 bool reverse=d>=0 && a[i][d]<a[j][d];
                 int hi=reverse?j:i,lo=reverse?i:j;
@@ -175,28 +175,18 @@ namespace thermo::detail {
                     else e[hi][d].L(r,c)+=b[r][c];
                 }
             });
-            int failed = 0;
-            // All candidates use only predecessor diagonal inverses.
-            #pragma omp parallel for schedule(static) reduction(|:failed)
-            for (int i = 0; i < n; ++i) {
+            for (int i : order) {
                 M h = .5 * (D[i] + D[i].transpose());
                 for (int k = 0; k < 3; k++)
                     if (!free[i][k])
                         h(k, k) = 1;
                 Eigen::LLT<M> llt(h);
                 if (llt.info() != Eigen::Success)
-                    { failed = 1; continue; }
+                    throw runtime_error("bad diag");
                 M m = llt.solve(M::Identity());
                 for (int k = 0; k < 3; k++)
                     if (!free[i][k])
                         m.row(k).setZero(), m.col(k).setZero();
-                diag[i] = h;
-                D[i] = m;
-            }
-            if (failed) throw runtime_error("bad diag");
-            #pragma omp parallel for schedule(static) reduction(|:failed)
-            for (int i = 0; i < n; ++i) {
-                const M& m = D[i];
                 double best = 0;
                 M reduction = M::Zero();
                 for (const auto& ed : e[i])
@@ -206,24 +196,23 @@ namespace thermo::detail {
                         if (score > best) {
                             best = score;
                             factor[i].lo = ed.lo;
-                            // Dampen the selected coupling equally in both transpose factors.
-                            factor[i].L = ((2. / 3.) * B).cast<float>();
+                            factor[i].L = B.cast<float>();
                             reduction = R;
                         }
                     }
-                Eigen::LLT<M> sl(diag[i] - reduction);
+                D[i] = m; // predecessor diagonal inverses only; not a global sparse matrix
+                Eigen::LLT<M> sl(h - reduction);
                 if (sl.info() != Eigen::Success)
-                    { failed = 1; continue; }
+                    throw runtime_error("fine aFSAI principal block not SPD");
                 M sc = sl.solve(M::Identity());
                 for (int k = 0; k < 3; k++)
                     if (!free[i][k])
                         sc.row(k).setZero(), sc.col(k).setZero();
                 inv[i] = sc.cast<float>();
             }
-            if (failed) throw runtime_error("fine principal block not SPD");
             decltype(e)().swap(e);
             child.resize(n, {-1, -1, -1});
-            for (int i = 0; i < n; ++i)
+            for (int i : order)
                 if (factor[i].lo >= 0) {
                     for (int& j : child[factor[i].lo])
                         if (j < 0) {
