@@ -141,7 +141,7 @@ namespace thermo::detail {
             }
             return y/s.count;
         }
-        // N = L D^-1 for the strictly lower axial stencil. Apply
+        // N = W L D^-1 for the strictly lower axial stencil. Apply
         // b - N x or its transpose counterpart, with distinct input and output.
         template<bool transpose>
         void sweep(const Field& b, const Field& x, Field& out) const {
@@ -200,10 +200,16 @@ namespace thermo::detail {
                         m.row(k).setZero(), m.col(k).setZero();
                 D[i] = m;
                 inv[i] = m.cast<float>();
+                // RMS coupling of this block row in diagonal energy coordinates.
+                double strength = 0;
+                for (const auto& ed : e[i])
+                    if (ed.lo >= 0)
+                        strength += ((ed.L * D[ed.lo]) * (m * ed.L).transpose()).trace();
+                const double weight = 1 + std::sqrt(std::max(0.0, strength) / 3.0);
                 for (int d = 0; d < 3; ++d) {
                     const auto& ed = e[i][d];
                     if (ed.lo >= 0) {
-                        factor[i][d] = {ed.lo, (ed.L * D[ed.lo]).cast<float>()};
+                        factor[i][d] = {ed.lo, (weight * (ed.L * D[ed.lo])).cast<float>()};
                         child[ed.lo][d] = i;
                     }
                 }
@@ -342,7 +348,7 @@ namespace thermo::detail {
         }
         void apply(const Field& r,Field& z) const{
             EV q = cycle(0, restrict(r));
-            // T = I - N + N^2. The fine correction is T^t D^-1 T / 2.
+            // T = I - N + N^2. The fine correction is T^t D^-1 T scaled by 0.6.
             sweep<false>(r, r, tmp);
             sweep<false>(r, tmp, work);
             #pragma omp parallel for schedule(static)
@@ -355,7 +361,7 @@ namespace thermo::detail {
             #pragma omp parallel for schedule(static)
             for (int i = 0; i < int(r.size()); ++i) {
                 Eigen::Map<V> v(z[i].data());
-                v = 0.5 * v + prolong_node(i, q);
+                v = 0.6 * v + prolong_node(i, q);
             }
         }
     };
