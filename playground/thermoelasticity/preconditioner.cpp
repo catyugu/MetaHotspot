@@ -5,9 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
-#include <map>
 #include <stdexcept>
-#include <tuple>
+#include <cstdlib>
 #include <vector>
 namespace thermo::detail {
     using Field=std::vector<Vec>;
@@ -18,9 +17,8 @@ namespace thermo::detail {
         using EV=Eigen::VectorXd;
         using S=Eigen::SparseMatrix<double>;
         using Mul=std::function<void(const Field&,Field&)>;
-        static constexpr int modes=6;
         struct Edge { int lo=-1; F L=F::Zero(); };
-        struct Group { Index cell; int off,k; };
+        struct Group { V candidate; int off,k; };
         struct Vertex { Index cell; int fine; std::array<int,3> dof; };
         struct Stencil { std::array<int,8> vertices; int count=0; };
         struct Level {
@@ -162,8 +160,113 @@ namespace thermo::detail {
                 Eigen::Map<V>(out[i].data()) = t;
             }
         }
+        struct Link { int j; double w; };
+        static void coarsen(Level& h, std::vector<Group>& next) {
+            const int n=h.blocks.size();
+            constexpr double theta = 0.25;
+            // Block Frobenius norm scaled by the two diagonal traces.
+            std::vector<std::vector<Link>> graph(n);
+            std::vector<int> owner(h.A.rows()),pos(n,-1);
+            std::vector<double> diag(n),best(n);
+            for(int i=0;i<n;++i){
+                auto g=h.blocks[i];
+                for(int d=0;d<g.k;++d){
+                    owner[g.off+d]=i;
+                    diag[i]+=h.A.coeff(g.off+d,g.off+d);
+                }
+            }
+            for(int i=0;i<n;++i){
+                auto g=h.blocks[i];
+                auto& row=graph[i];
+                auto start=row.size();
+                for(int d=0;d<g.k;++d)
+                    for(S::InnerIterator a(h.A,g.off+d);a;++a){
+                        int j=owner[a.row()];
+                        if(j==i)continue;
+                        if(pos[j]<0){
+                            pos[j]=int(row.size());
+                            row.push_back({j,0});
+                        }
+                        row[pos[j]].w+=a.value()*a.value();
+                    }
+                for(auto k=start;k<row.size();++k){
+                    auto& [j,w]=row[k];pos[j]=-1;
+                    w=std::sqrt(w/(diag[i]*diag[j]));
+                    graph[j].push_back({i,w});
+                    best[i]=std::max(best[i],w);best[j]=std::max(best[j],w);
+                }
+            }
+            std::vector<int> id(n,-1);
+            std::vector<std::vector<Link>> interp(n);
+            constexpr int limit = 8;
+            // Greedy maximal independent set on the symmetric strong graph.
+            // Partly constrained blocks retain their own independent components.
+            for(int i=0;i<n;++i){
+                if(h.blocks[i].k!=3 || std::none_of(graph[i].begin(),graph[i].end(),[&](Link e){
+                    return id[e.j]>=0 && h.blocks[e.j].k==3 && e.w>=theta*std::max(best[i],best[e.j]);
+                }))id[i]=0;
+            }
+            for(int i=0;i<n;++i)if(id[i]<0){
+                auto& row=interp[i];
+                for(auto e:graph[i])if(id[e.j]>=0 && h.blocks[e.j].k==3)
+                    row.push_back(e);
+                std::sort(row.begin(),row.end(),[](Link a,Link b){return a.w>b.w;});
+                if(row.size()>limit)row.resize(limit);
+                // Minimize sum p_j^2 / strength_ij subject to reproducing
+                // the constant and three affine candidates. Dependent moments
+                // are admissible if the system is consistent.
+                Eigen::Matrix4d gram=Eigen::Matrix4d::Zero();
+                double scale=0;
+                for(auto e:row)scale=std::max(scale,(h.blocks[e.j].candidate-h.blocks[i].candidate).norm());
+                if(!(scale>0)){ id[i]=0; continue; }
+                auto moment=[&](int j){
+                    Eigen::Vector4d v;
+                    v<<1.,(h.blocks[j].candidate-h.blocks[i].candidate)/scale;
+                    return v;
+                };
+                for(auto e:row){
+                    auto v=moment(e.j);
+                    gram.noalias()+=e.w*v*v.transpose();
+                }
+                Eigen::Vector4d x=gram.fullPivLu().solve(Eigen::Vector4d::UnitX());
+                double norm=0;
+                for(auto& e:row){
+                    e.w*=moment(e.j).dot(x);norm+=std::abs(e.w);
+                }
+                // Promote rows that require large extrapolation or fail the fit.
+                if(!(norm<=1.5) || (gram*x-Eigen::Vector4d::UnitX()).norm()>1e-8)
+                    id[i]=0;
+            }
+            int count=0;
+            for(int i=0;i<n;++i)if(id[i]>=0){
+                const auto& g=h.blocks[i];
+                id[i]=count;
+                next.push_back({g.candidate,count,g.k});
+                count+=g.k;
+            }
+            if(count==h.A.rows())
+                throw std::runtime_error("AMG cannot reduce this graph while preserving affine candidates");
+            std::vector<Eigen::Triplet<double>> ts;
+            ts.reserve(3*h.A.rows());
+            for(int i=0;i<n;++i){
+                auto g=h.blocks[i];
+                auto put=[&](int j,double w){
+                    for(int d=0;d<g.k;++d)ts.emplace_back(g.off+d,id[j]+d,w);
+                };
+                if(id[i]>=0){put(i,1);continue;}
+                double sum=0;
+                for(auto e:interp[i])sum+=e.w;
+                for(auto e:interp[i])if(std::abs(e.w)>1e-10)put(e.j,e.w/sum);
+            }
+            h.P.resize(h.A.rows(),count);h.P.setFromTriplets(ts.begin(),ts.end());
+        }
+
+        Mul stiffness;
+        FreeMask active;
+        mutable Field residual, correction;
         Data(const std::vector<Vec>& p,const std::vector<Index>& a,Index nn,const FreeMask& free,
-            const Mul& A,const Blocks& blocks,const Q1Blocks& quadrature,int coarsest_dofs):fine(nn)
+            const Mul& A,const Blocks& blocks,const Q1Blocks& quadrature,int coarsest_dofs):fine(nn),
+            stiffness(A), active(free), residual(p.size()), correction(p.size())
         {
             using namespace std;
             const int n=p.size();
@@ -240,7 +343,7 @@ namespace thermo::detail {
                 vertex_at_fine[g.fine]=v;
                 for(int& j:g.dof)if(j>=0)j=nc++;
                 int k=nc-start;if(!k)continue;
-                ag.push_back({g.cell,start,k});
+                ag.push_back({Eigen::Map<const V>(p[g.fine].data()),start,k});
             }
             if(nc==0)throw runtime_error("Q1 coarse space empty with current constraints");
             std::cerr<<"Q1 vertices "<<vertices.size()<<" free DOFs "<<nc<<"\n";
@@ -285,84 +388,55 @@ namespace thermo::detail {
                     if(diff>1e-11)throw runtime_error("Q1 Galerkin mismatch");
                 }
             }
-            // Protect knot planes of exposed original cell faces and essential constraints.
-            // Hence all nested cells lie inside the occupied domain before interpolating.
-            std::array<std::vector<char>,3> fixed; std::array<std::vector<int>,3> knots;
-            std::array<std::vector<double>,3> coord;
-            for(int d=0;d<3;++d){fixed[d].resize(coarse[d]);coord[d].resize(coarse[d]);for(int i=0;i<coarse[d];++i)knots[d].push_back(i);}
-            for(const auto& v:vertices)for(int d=0;d<3;++d){
-                coord[d][v.cell[d]]=p[v.fine][d];
-                if(*min_element(v.dof.begin(),v.dof.end())<0)fixed[d][v.cell[d]]=true;
-            }
-            for(int i=0;i<n;++i)if((a[i][0]&a[i][1]&a[i][2]&1)){
-                for(int d=0;d<3;++d)for(int sign:{-1,1}){
-                    Index j=a[i];j[d]+=2*sign;
-                    if(!inside(j,nn)||layout[off(j,nn)]<0)fixed[d][(a[i][d]+sign)/2]=true;
-                }
-            }
-            for(int d=0;d<3;++d){fixed[d].front()=true;fixed[d].back()=true;}
-            std::vector<std::array<int,3>> prev(vertices.size());
-            for(int i=0;i<int(vertices.size());++i)prev[i]=vertices[i].dof;
-            for(;;){
-                std::cerr<<"level "<<H.rows()<<" lower nnz "<<H.nonZeros()<<"\n";
-                if(H.rows()<=coarsest_dofs)break;
-                auto& h=levels.emplace_back();h.A.swap(H);h.blocks.swap(ag);
-                std::array<std::vector<int>,3> next;
-                for(int d=0;d<3;++d){
-                    const auto& k=knots[d];next[d].push_back(k.front());
-                    for(int lo=0,hi=1;hi<int(k.size());++hi)if(fixed[d][k[hi]]){
-                        for(int j=lo+2;j<hi;j+=2)next[d].push_back(k[j]);
-                        next[d].push_back(k[hi]);lo=hi;
-                    }
-                }
-                std::vector<std::array<int,3>> ids(vertices.size(),{-1,-1,-1});
-                int count=0;
-                for(auto& g:h.blocks){ Index j=g.cell;
-                    bool keep=true;for(int d=0;d<3;++d)keep&=binary_search(next[d].begin(),next[d].end(),j[d]);
-                    if(!keep)continue;
-                    int v=low[off(j,coarse)],start=count;
-                    for(int c=0;c<3;++c)if(prev[v][c]>=0)ids[v][c]=count++;
-                    ag.push_back({j,start,count-start});
-                }
-                if(count>=h.A.rows())throw runtime_error("protected geometry cannot coarsen to requested threshold");
-                std::vector<Eigen::Triplet<double>> ts;ts.reserve(h.A.rows()*3);
-                for(auto& g:h.blocks){int v=low[off(g.cell,coarse)];int k[3][2],nt[3];double w[3][2];
-                    for(int d=0;d<3;++d){int j=g.cell[d];auto hi=lower_bound(next[d].begin(),next[d].end(),j);
-                        if(*hi==j){nt[d]=1;k[d][0]=j;w[d][0]=1;}
-                        else{nt[d]=2;k[d][0]=*(hi-1);k[d][1]=*hi;
-                            w[d][1]=(coord[d][j]-coord[d][k[d][0]])/(coord[d][k[d][1]]-coord[d][k[d][0]]);w[d][0]=1.-w[d][1];}
-                    }
-                    for(int z=0;z<nt[2];++z)for(int y=0;y<nt[1];++y)for(int x=0;x<nt[0];++x){
-                        int u=low[off({k[0][x],k[1][y],k[2][z]},coarse)];
-                        if(u<0)throw runtime_error("nested Q1 support outside active mesh");
-                        for(int c=0;c<3;++c)if(prev[v][c]>=0&&ids[u][c]>=0)
-                            ts.emplace_back(prev[v][c],ids[u][c],w[0][x]*w[1][y]*w[2][z]);
-                    }
-                }
-                h.P.resize(h.A.rows(),count);h.P.setFromTriplets(ts.begin(),ts.end());decltype(ts)().swap(ts);prev.swap(ids);knots.swap(next);
-                S tmp=h.A.selfadjointView<Eigen::Lower>()*h.P;
-                H=h.P.transpose()*tmp;H.prune([](int r,int c,double v){return r>=c && v!=0.;});H.makeCompressed();H.data().squeeze();prepare(h);
+            while (H.rows() > coarsest_dofs) {
+                auto& h = levels.emplace_back();
+                h.A.swap(H);
+                h.blocks.swap(ag);
+                coarsen(h, ag);
+                std::cerr << "AMG " << h.A.rows() << " lower nnz " << h.A.nonZeros()
+                          << " P nnz " << h.P.nonZeros() << " coarse " << h.P.cols() << "\n";
+                S product = h.A.selfadjointView<Eigen::Lower>() * h.P;
+                H = h.P.transpose() * product;
+                H.prune([](int r, int c, double v) { return r >= c && v != 0.; });
+                H.makeCompressed();
+                H.data().squeeze();
+                prepare(h);
             }
             chol.compute(H);
             if(chol.info()!=Eigen::Success||(chol.vectorD().array()<=0).any())throw runtime_error("coarsest not SPD");
         }
-        void apply(const Field& r,Field& z) const{
-            EV q = cycle(0, restrict(r));
-            // T = I - N + N^2. The fine correction is T^t D^-1 T scaled by 0.6.
+        void update_residual(const Field& r, const Field& z) const {
+            stiffness(z, residual);
+            #pragma omp parallel for schedule(static)
+            for (int i = 0; i < int(r.size()); ++i)
+                for (int d = 0; d < 3; ++d)
+                    residual[i][d] = active[i][d] ? r[i][d] - residual[i][d] : 0.;
+        }
+        void smooth(const Field& r, Field& z) const {
+            // Damped symmetric Q2 relaxation, T = I - N + N^2.
+            constexpr double damping = 0.5;
             sweep<false>(r, r, tmp);
             sweep<false>(r, tmp, work);
             #pragma omp parallel for schedule(static)
             for (int i = 0; i < int(r.size()); ++i) {
                 Eigen::Map<V> y(work[i].data());
-                y = (inv[i].cast<double>() * y).eval();
+                y = (damping * inv[i].cast<double>() * y).eval();
             }
             sweep<true>(work, work, tmp);
             sweep<true>(work, tmp, z);
+        }
+        void apply(const Field& r, Field& z) const {
+            smooth(r, z);
+            update_residual(r, z);
+            const EV q = cycle(0, restrict(residual));
             #pragma omp parallel for schedule(static)
-            for (int i = 0; i < int(r.size()); ++i) {
-                Eigen::Map<V> v(z[i].data());
-                v = 0.6 * v + prolong_node(i, q);
-            }
+            for (int i = 0; i < int(r.size()); ++i)
+                Eigen::Map<V>(z[i].data()) += prolong_node(i, q);
+            update_residual(r, z);
+            smooth(residual, correction);
+            #pragma omp parallel for schedule(static)
+            for (int i = 0; i < int(r.size()); ++i)
+                Eigen::Map<V>(z[i].data()) += Eigen::Map<const V>(correction[i].data());
         }
     };
     Preconditioner::Preconditioner(const std::vector<Vec>& points,const std::vector<Index>& logical_nodes,
