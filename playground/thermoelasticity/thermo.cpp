@@ -214,37 +214,24 @@ namespace thermo {
                     }
                 }
             }
-            void apply(const Result& result, const array<vector<int>, 8>& colors, const Field& u, Field& out,
-                int component = -1) const
+            // Each axial edge has exactly one endpoint at the midpoint along its axis.
+            // Accumulate it once per cell. Same-color cells share no nodes.
+            void fine_blocks(const Result& result, const array<vector<int>,8>& colors, const detail::Emit& emit) const
             {
-                fill(out.begin(), out.end(), Vec {});
-                // Same-color cells have disjoint Q2 nodes, so scatter needs no atomics.
-#ifdef _OPENMP
-#pragma omp parallel if (data.size() >= 256)
-#endif
-                {
-                    for (const auto& group : colors) {
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-                        for (int l = 0; l < int(group.size()); ++l) {
-                            int k = group[l];
-                            const auto& cell = data[k];
-                            const auto& nodes = result.elements[k].nodes;
-                            // A fine color occurs at most once in a Q2 cell.
-                            // Only the diagonal and adjacent axial rows are read.
-                            if (component >= 0) {
-                                int a = 0;
-                                while (a < 27 && u[nodes[a]][component] == 0)
-                                    ++a;
-                                if (a == 27)
-                                    continue;
-                                int pick[4] = {a}, count = 1;
-                                for (int d : {1, 3, 9}) {
-                                    int digit = a / d % 3;
-                                    if (digit != 1)
-                                        pick[count++] = a + (1 - digit) * d;
-                                }
+                for(const auto& group:colors){
+                    #pragma omp parallel for schedule(static)
+                    for(int k0=0;k0<int(group.size());++k0){
+                        int k=group[k0];
+                        const auto& cell=data[k];
+                        const auto& nodes=result.elements[k].nodes;
+                        for(int a=0;a<27;++a){
+                            std::array<Vec,3> block[4]{};
+                            int pick[4]={a},count=1;
+                            for(int d:{1,3,9}){
+                                int digit=a/d%3;
+                                if(digit!=1)pick[count++]=a+(1-digit)*d;
+                            }
+                            for(int component=0;component<3;++component){
                                 Vec accum[4] {};
                                 for (int q = 0; q < 27; ++q) {
                                     const auto& g = gradients[q];
@@ -262,11 +249,33 @@ namespace thermo {
                                         accum[j][2] += xz * X + yz * Y + zz * Z;
                                     }
                                 }
-                                for (int j = 0; j < count; j++)
-                                    for (int d = 0; d < 3; d++)
-                                        out[nodes[pick[j]]][d] += accum[j][d];
-                                continue;
+                                for(int j=0;j<count;++j)
+                                    for(int v=0;v<3;++v)block[j][v][component]=accum[j][v];
                             }
+                            for(int j=0;j<count;++j){
+                                int delta=abs(pick[j]-a);
+                                emit(nodes[pick[j]],nodes[a],j==0?-1:delta==1?0:delta==3?1:2,block[j]);
+                            }
+                        }
+                    }
+                }
+            }
+            void apply(const Result& result, const array<vector<int>, 8>& colors, const Field& u, Field& out) const
+            {
+                fill(out.begin(), out.end(), Vec {});
+                // Same-color cells have disjoint Q2 nodes, so scatter needs no atomics.
+#ifdef _OPENMP
+#pragma omp parallel if (data.size() >= 256)
+#endif
+                {
+                    for (const auto& group : colors) {
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                        for (int l = 0; l < int(group.size()); ++l) {
+                            int k = group[l];
+                            const auto& cell = data[k];
+                            const auto& nodes = result.elements[k].nodes;
                             Local local, f {};
                             bool nonzero = false;
                             for (int a = 0; a < 27; ++a) {
@@ -425,7 +434,8 @@ namespace thermo {
         auto& result = sys.result;
         auto& u = result.displacement;
         detail::Preconditioner preconditioner(result.points, sys.logical, sys.fine, sys.active,
-            [&](const Field& x, Field& y, int component) { sys.Kernel::apply(result, sys.colors, x, y, component); },
+            [&](const Field& x, Field& y) { sys.Kernel::apply(result, sys.colors, x, y); },
+            [&](const detail::Emit& f){sys.fine_blocks(result,sys.colors,f);},
             [&](const detail::Q1Emit& f){sys.q1_blocks(result,sys.colors,f);},coarsest_dofs);
         auto ready = Clock::now();
         result.setup_seconds = chrono::duration<double>(ready - start).count();

@@ -12,8 +12,8 @@ namespace thermo::detail {
         std::unique_ptr<Data> data;
 
     public:
-        Preconditioner(const std::vector<Vec>&, const std::vector<Index>&, Index, const FreeMask&, const std::function<void(const std::vector<Vec>&, std::vector<Vec>&, int)>&,
-            const Q1Blocks&, int coarsest_dofs = 5000);
+        Preconditioner(const std::vector<Vec>&, const std::vector<Index>&, Index, const FreeMask&, const std::function<void(const std::vector<Vec>&, std::vector<Vec>&)>&,
+            const Blocks&, const Q1Blocks&, int coarsest_dofs = 5000);
         ~Preconditioner();
         void apply(const std::vector<Vec>&, std::vector<Vec>&) const;
     };

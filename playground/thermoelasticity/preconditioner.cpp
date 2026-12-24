@@ -17,8 +17,7 @@ namespace thermo::detail {
         using F=Eigen::Matrix3f;
         using EV=Eigen::VectorXd;
         using S=Eigen::SparseMatrix<double>;
-        using Mul=std::function<void(const Field&,Field&,int)>;
-        struct Pair{int row, hi, dim;};
+        using Mul=std::function<void(const Field&,Field&)>;
         static constexpr int modes=6;
         struct Edge { int lo=-1; F L=F::Zero(); };
         struct Group { Index cell; int off,k; };
@@ -154,7 +153,7 @@ namespace thermo::detail {
             }
         }
         Data(const std::vector<Vec>& p,const std::vector<Index>& a,Index nn,const FreeMask& free,
-            const Mul& A,const Q1Blocks& quadrature,int coarsest_dofs):fine(nn)
+            const Mul& A,const Blocks& blocks,const Q1Blocks& quadrature,int coarsest_dofs):fine(nn)
         {
             using namespace std;
             const int n=p.size();
@@ -164,55 +163,18 @@ namespace thermo::detail {
             work.resize(n);factor.resize(n);inv.resize(n);
             {
                 vector<int> order;for(int i:layout)if(i>=0)order.push_back(i);
-                vector<array<Edge,3>> e(n);vector<M> D(n,M::Zero());
-            array<vector<int>,27> col; array<vector<Pair>,27> read;
-            auto color=[](Index a){return a[0]%3+3*(a[1]%3+3*(a[2]%3));};
-            for (int i = 0; i < n; ++i) {
-
-                col[color(a[i])].push_back(i);
-            }
-
-            for (int i = 0; i < n; i++)
-                for (int d = 0; d < 3; ++d)
-                    if (a[i][d] % 2)
-                        for (int t : {-1, 1}) {
-                            auto b = a[i];
-                            b[d] += t;
-                            if (!inside(b, nn))
-                                continue;
-                            int j = layout[off(b, nn)];
-                            if (j < 0)
-                                continue;
-                            int hi = t > 0 ? j : i, lo = t > 0 ? i : j;
-                            e[hi][d].lo = lo;
-                            read[color(b)].push_back({i, hi, d});
-                        }
-            Field x(n), y(n);
-            for (int c = 0; c < 27; c++)
-                for (int k = 0; k < 3; k++) {
-                    fill(x.begin(), x.end(), Vec {});
-                    for (int i : col[c])
-                        if (free[i][k])
-                            x[i][k] = 1;
-                    A(x, y, k);
-                    for (int i : col[c])
-                        for (int v = 0; v < 3; v++)
-                            if (free[i][v] && free[i][k])
-                                D[i](v, k) = y[i][v];
-                    for (auto [row, hi, d] : read[c]) {
-                        auto& edge = e[hi][d];
-                        int j = hi == row ? edge.lo : hi;
-                        if (!free[j][k])
-                            continue;
-                        for (int v = 0; v < 3; v++)
-                            if (free[row][v]) {
-                                if (hi == row)
-                                    edge.L(v, k) = y[row][v];
-                                else
-                                    edge.L(k, v) = y[row][v];
-                            }
-                    }
+                struct Coupling { int lo=-1; M L=M::Zero(); };
+                vector<array<Coupling,3>> e(n);vector<M> D(n,M::Zero());
+            blocks([&](int i,int j,int d,const array<Vec,3>& b){
+                bool reverse=d>=0 && a[i][d]<a[j][d];
+                int hi=reverse?j:i,lo=reverse?i:j;
+                if(d>=0)e[hi][d].lo=lo;
+                for(int r=0;r<3;++r)for(int c=0;c<3;++c)if(free[i][r]&&free[j][c]){
+                    if(d<0)D[i](r,c)+=b[r][c];
+                    else if(reverse)e[hi][d].L(c,r)+=b[r][c];
+                    else e[hi][d].L(r,c)+=b[r][c];
                 }
+            });
             for (int i : order) {
                 M h = .5 * (D[i] + D[i].transpose());
                 for (int k = 0; k < 3; k++)
@@ -229,7 +191,7 @@ namespace thermo::detail {
                 M reduction = M::Zero();
                 for (const auto& ed : e[i])
                     if (ed.lo >= 0) {
-                        M Aij = ed.L.cast<double>(), B = Aij * D[ed.lo], R = B * Aij.transpose();
+                        M Aij = ed.L, B = Aij * D[ed.lo], R = B * Aij.transpose();
                         double score = (m * R).trace();
                         if (score > best) {
                             best = score;
@@ -323,7 +285,7 @@ namespace thermo::detail {
                     EV x(nc);for(int i=0;i<nc;++i)x[i]=sin(i*0.731+seed)+cos(i*1.127-seed);
                     for(int i=0;i<n;++i)Eigen::Map<V>(u[i].data())=prolong_node(i,x);
                     for(int i=0;i<n;++i)for(int c=0;c<3;++c)if(!free[i][c]&&u[i][c]!=0)throw runtime_error("Q1 constraint failure");
-                    A(u,r,-1); EV want=restrict(r),got=H.selfadjointView<Eigen::Lower>()*x;
+                    A(u,r); EV want=restrict(r),got=H.selfadjointView<Eigen::Lower>()*x;
                     double diff=(want-got).norm()/want.norm();
                     std::cerr<<"Q1 Galerkin relative check "<<diff<<"\n";
                     if(diff>1e-11)throw runtime_error("Q1 Galerkin mismatch");
@@ -401,8 +363,8 @@ namespace thermo::detail {
         }
     };
     Preconditioner::Preconditioner(const std::vector<Vec>& points,const std::vector<Index>& logical_nodes,
-        Index extent,const FreeMask& free,const std::function<void(const Field&,Field&,int)>& apply,const Q1Blocks& quadrature,int coarsest_dofs)
-        : data(std::make_unique<Data>(points,logical_nodes,extent,free,apply,quadrature,coarsest_dofs)) {}
+        Index extent,const FreeMask& free,const std::function<void(const Field&,Field&)>& apply,const Blocks& blocks,const Q1Blocks& quadrature,int coarsest_dofs)
+        : data(std::make_unique<Data>(points,logical_nodes,extent,free,apply,blocks,quadrature,coarsest_dofs)) {}
     Preconditioner::~Preconditioner()=default;
     void Preconditioner::apply(const Field& r,Field& z)const{data->apply(r,z);}
 }
