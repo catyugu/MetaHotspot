@@ -49,18 +49,7 @@ namespace examples {
         m.temperature.assign((count[0] + 1) * (count[1] + 1) * (count[2] + 1), 100);
         m.region.assign(count[0] * count[1] * count[2], 0);
         m.materials = {substrate(), isotropic(130e9, .28, 2.6e-6)};
-        m.prescribed = [lengths](Vec p) {
-            Vec u {NAN, NAN, NAN};
-            if (p[2] == 0) {
-                if (p[0] == 0 && p[1] == 0)
-                    u = {};
-                if (p[0] == lengths[0] && p[1] == 0)
-                    u[1] = u[2] = 0;
-                if (p[0] == 0 && p[1] == lengths[1])
-                    u[2] = 0;
-            }
-            return u;
-        };
+        m.prescribed = [](Vec p) { return p[0] == 0 ? Vec {} : Vec {NAN, NAN, NAN}; };
         return m;
     }
 
