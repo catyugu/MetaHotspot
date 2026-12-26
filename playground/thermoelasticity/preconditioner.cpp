@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -222,6 +223,7 @@ namespace thermo::detail {
             int j;
             double w;
         };
+        inline static const double tol = std::sqrt(std::numeric_limits<double>::epsilon());
         static void coarsen(Level& h, std::vector<Group>& next)
         {
             const int n = h.blocks.size();
@@ -267,7 +269,6 @@ namespace thermo::detail {
                 M p;
             };
             std::vector<Bond> bonds;
-            constexpr int limit = 3;
             // Greedy maximal independent set on the symmetric strong graph.
             // Partly constrained blocks retain their own independent components.
             for (int i = 0; i < n; ++i) {
@@ -280,17 +281,45 @@ namespace thermo::detail {
                 if (id[i] < 0) {
                     auto& row = graph[i];
                     std::erase_if(row, [&](Link e) { return id[e.j] < 0 || h.blocks[e.j].k != 3; });
-                    std::sort(row.begin(), row.end(), [](Link a, Link b) { return a.w > b.w; });
-                    if (row.size() > limit)
-                        row.resize(limit);
-                    // Evaluate the closest rigid motion of a short coarse stencil.
                     auto r = [&](Link e) -> V { return h.blocks[e.j].position - h.blocks[i].position; };
-                    // A bracketing pair determines the fitted displacement even when spin is ambiguous.
-                    if (row.size() > 2) {
-                        V a = r(row[0]), b = r(row[1]);
-                        if (a.dot(b) < 0 && a.cross(b).norm() <= 1e-12 * a.norm() * b.norm())
-                            row.resize(2);
+                    auto strongest = std::max_element(row.begin(), row.end(), [](Link a, Link b) { return a.w < b.w; });
+                    std::iter_swap(row.begin(), strongest);
+                    // Pivoted modified Gram-Schmidt on unit secants from the strongest neighbor.
+                    // Prefer strong directions that span the target projection without extrapolation.
+                    M Q;
+                    int rank = 0;
+                    std::size_t used = 1;
+                    const V origin = r(row.front());
+                    V residual = origin;
+                    while (used < row.size() && rank < Q.cols() && residual.norm() > tol * origin.norm()) {
+                        auto pivot = row.end();
+                        double score = 0;
+                        for (auto it = row.begin() + used; it != row.end(); ++it) {
+                            V v = r(*it) - origin;
+                            const double scale = v.norm();
+                            for (int k = 0; k < rank; ++k)
+                                v -= Q.col(k).dot(v) * Q.col(k);
+                            const double length = v.norm();
+                            if (length <= tol * scale || r(*it).dot(residual) > tol * residual.squaredNorm())
+                                continue;
+                            const double value = -it->w * v.dot(residual) / scale;
+                            if (value > score) {
+                                score = value;
+                                pivot = it;
+                                Q.col(rank) = v / length;
+                            }
+                        }
+                        if (pivot == row.end())
+                            break;
+                        std::iter_swap(row.begin() + used++, pivot);
+                        residual -= Q.col(rank).dot(residual) * Q.col(rank);
+                        ++rank;
                     }
+                    if (!rank) {
+                        id[i] = 0;
+                        continue;
+                    }
+                    row.resize(used);
                     V m = V::Zero();
                     double sum = 0;
                     for (auto e : row) {
@@ -308,19 +337,16 @@ namespace thermo::detail {
                         x << 0, -d.z(), d.y(), d.z(), 0, -d.x(), -d.y(), d.x(), 0;
                         return x;
                     };
-                    // Eliminate spin from the weighted rigid fit. Only R J = [m]x must be consistent.
+                    // A singular spin is harmless if the target displacement is identifiable.
                     M J = C.trace() * M::Identity() - C;
-                    M R = -J.fullPivLu().solve(cross(m)).transpose();
-                    auto start = bonds.size();
-                    double gain = 0;
+                    M R = -Eigen::FullPivLU<M>(J).setThreshold(tol).solve(cross(m)).transpose();
+                    if (!((R * J - cross(m)).norm() <= tol * std::sqrt(C.trace()))) {
+                        id[i] = 0;
+                        continue;
+                    }
                     for (auto e : row) {
                         M B = (e.w / sum) * (M::Identity() + R * cross(r(e) - m));
-                        gain += B.norm();
                         bonds.push_back({i, e.j, B});
-                    }
-                    if (!(gain <= 1.5 * std::sqrt(3.) && (R * J - cross(m)).norm() <= 1e-8 * std::sqrt(C.trace()))) {
-                        bonds.resize(start);
-                        id[i] = 0;
                     }
                 }
             int count = 0;
@@ -344,14 +370,14 @@ namespace thermo::detail {
             for (const auto& [i, j, B] : bonds)
                 for (int r = 0; r < 3; ++r)
                     for (int c = 0; c < 3; ++c)
-                        if (std::abs(B(r, c)) > 1e-12)
+                        if (std::abs(B(r, c)) > tol)
                             ts.emplace_back(h.blocks[i].off + r, id[j] + c, B(r, c));
             h.P.resize(h.A.rows(), count);
             h.P.setFromTriplets(ts.begin(), ts.end());
         }
 
         Mul stiffness;
-        double q2_omega = 2.0 / 3.0;
+        static constexpr double q2_omega = 2.0 / 3.0;
         FreeMask active;
         mutable Field residual, correction;
         Data(const std::vector<Vec>& p, const std::vector<Index>& a, Index nn, const FreeMask& free, const Mul& A,
@@ -360,12 +386,6 @@ namespace thermo::detail {
         {
             using namespace std;
             const int n = p.size();
-            if (const char* value = std::getenv("Q2_OMEGA")) {
-                char* end = nullptr;
-                q2_omega = std::strtod(value, &end);
-                if (*end || !(q2_omega > 0 && std::isfinite(q2_omega)))
-                    throw invalid_argument("Q2_OMEGA must be finite and positive");
-            }
             if (coarsest_dofs < 1)
                 throw invalid_argument("coarsest_dofs must be positive");
             layout.assign(nn[0] * nn[1] * nn[2], -1);
@@ -540,7 +560,7 @@ namespace thermo::detail {
                     EV want = restrict(r), got = H.selfadjointView<Eigen::Lower>() * x;
                     double diff = (want - got).norm() / want.norm();
                     std::cerr << "Q1 Galerkin relative check " << diff << "\n";
-                    if (diff > 1e-11)
+                    if (diff > tol)
                         throw runtime_error("Q1 Galerkin mismatch");
                 }
             }
