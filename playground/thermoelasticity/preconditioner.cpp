@@ -23,7 +23,7 @@ namespace thermo::detail {
             F L = F::Zero();
         };
         struct Group {
-            V candidate;
+            V position;
             int off, k;
         };
         struct Vertex {
@@ -262,8 +262,12 @@ namespace thermo::detail {
                 }
             }
             std::vector<int> id(n, -1);
-            std::vector<std::vector<Link>> interp(n);
-            constexpr int limit = 8;
+            struct Bond {
+                int i, j;
+                M p;
+            };
+            std::vector<Bond> bonds;
+            constexpr int limit = 3;
             // Greedy maximal independent set on the symmetric strong graph.
             // Partly constrained blocks retain their own independent components.
             for (int i = 0; i < n; ++i) {
@@ -274,72 +278,74 @@ namespace thermo::detail {
             }
             for (int i = 0; i < n; ++i)
                 if (id[i] < 0) {
-                    auto& row = interp[i];
-                    for (auto e : graph[i])
-                        if (id[e.j] >= 0 && h.blocks[e.j].k == 3)
-                            row.push_back(e);
+                    auto& row = graph[i];
+                    std::erase_if(row, [&](Link e) { return id[e.j] < 0 || h.blocks[e.j].k != 3; });
                     std::sort(row.begin(), row.end(), [](Link a, Link b) { return a.w > b.w; });
                     if (row.size() > limit)
                         row.resize(limit);
-                    // Minimize sum p_j^2 / strength_ij subject to reproducing
-                    // the constant and three affine candidates. Dependent moments
-                    // are admissible if the system is consistent.
-                    Eigen::Matrix4d gram = Eigen::Matrix4d::Zero();
-                    double scale = 0;
-                    for (auto e : row)
-                        scale = std::max(scale, (h.blocks[e.j].candidate - h.blocks[i].candidate).norm());
-                    if (!(scale > 0)) {
-                        id[i] = 0;
-                        continue;
+                    // Evaluate the closest rigid motion of a short coarse stencil.
+                    auto r = [&](Link e) -> V { return h.blocks[e.j].position - h.blocks[i].position; };
+                    // A bracketing pair determines the fitted displacement even when spin is ambiguous.
+                    if (row.size() > 2) {
+                        V a = r(row[0]), b = r(row[1]);
+                        if (a.dot(b) < 0 && a.cross(b).norm() <= 1e-12 * a.norm() * b.norm())
+                            row.resize(2);
                     }
-                    auto moment = [&](int j) {
-                        Eigen::Vector4d v;
-                        v << 1., (h.blocks[j].candidate - h.blocks[i].candidate) / scale;
-                        return v;
-                    };
+                    V m = V::Zero();
+                    double sum = 0;
                     for (auto e : row) {
-                        auto v = moment(e.j);
-                        gram.noalias() += e.w * v * v.transpose();
+                        m += e.w * r(e);
+                        sum += e.w;
                     }
-                    Eigen::Vector4d x = gram.fullPivLu().solve(Eigen::Vector4d::UnitX());
-                    double norm = 0;
-                    for (auto& e : row) {
-                        e.w *= moment(e.j).dot(x);
-                        norm += std::abs(e.w);
+                    m /= sum;
+                    M C = M::Zero();
+                    for (auto e : row) {
+                        V d = r(e) - m;
+                        C += (e.w / sum) * d * d.transpose();
                     }
-                    // Promote rows that require large extrapolation or fail the fit.
-                    if (!(norm <= 1.5) || (gram * x - Eigen::Vector4d::UnitX()).norm() > 1e-8)
+                    auto cross = [](V d) {
+                        M x;
+                        x << 0, -d.z(), d.y(), d.z(), 0, -d.x(), -d.y(), d.x(), 0;
+                        return x;
+                    };
+                    // Eliminate spin from the weighted rigid fit. Only R J = [m]x must be consistent.
+                    M J = C.trace() * M::Identity() - C;
+                    M R = -J.fullPivLu().solve(cross(m)).transpose();
+                    auto start = bonds.size();
+                    double gain = 0;
+                    for (auto e : row) {
+                        M B = (e.w / sum) * (M::Identity() + R * cross(r(e) - m));
+                        gain += B.norm();
+                        bonds.push_back({i, e.j, B});
+                    }
+                    if (!(gain <= 1.5 * std::sqrt(3.) && (R * J - cross(m)).norm() <= 1e-8 * std::sqrt(C.trace()))) {
+                        bonds.resize(start);
                         id[i] = 0;
+                    }
                 }
             int count = 0;
             for (int i = 0; i < n; ++i)
                 if (id[i] >= 0) {
                     const auto& g = h.blocks[i];
                     id[i] = count;
-                    next.push_back({g.candidate, count, g.k});
+                    next.push_back({g.position, count, g.k});
                     count += g.k;
                 }
             if (count == h.A.rows())
-                throw std::runtime_error("AMG cannot reduce this graph while preserving affine candidates");
+                throw std::runtime_error("AMG cannot reduce this graph with rigid interpolation");
             std::vector<Eigen::Triplet<double>> ts;
             ts.reserve(3 * h.A.rows());
             for (int i = 0; i < n; ++i) {
                 auto g = h.blocks[i];
-                auto put = [&](int j, double w) {
+                if (id[i] >= 0)
                     for (int d = 0; d < g.k; ++d)
-                        ts.emplace_back(g.off + d, id[j] + d, w);
-                };
-                if (id[i] >= 0) {
-                    put(i, 1);
-                    continue;
-                }
-                double sum = 0;
-                for (auto e : interp[i])
-                    sum += e.w;
-                for (auto e : interp[i])
-                    if (std::abs(e.w) > 1e-10)
-                        put(e.j, e.w / sum);
+                        ts.emplace_back(g.off + d, id[i] + d, 1.);
             }
+            for (const auto& [i, j, B] : bonds)
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        if (std::abs(B(r, c)) > 1e-12)
+                            ts.emplace_back(h.blocks[i].off + r, id[j] + c, B(r, c));
             h.P.resize(h.A.rows(), count);
             h.P.setFromTriplets(ts.begin(), ts.end());
         }
