@@ -1,96 +1,136 @@
 #pragma once
 #include "../thermo.hpp"
 #include <algorithm>
-#include <string>
-
 #include <cmath>
 #include <stdexcept>
+#include <string>
 
 namespace examples {
     using namespace thermo;
 
     inline Material substrate()
     {
-        Matrix c {{{36, 7, 4, 0, 0, 3}, {7, 24, 3, 0, 0, 2}, {4, 3, 12, 0, 0, 0}, {0, 0, 0, 5, 1, 0},
-            {0, 0, 0, 1, 6, 0}, {3, 2, 0, 0, 0, 9}}};
-        auto sample = [&](double t, double modulus, double expansion) {
-            Sample s {t, c, {13, 19, 40, 0, 0, 4}};
-            for (auto& row : s.stiffness)
-                for (auto& v : row)
-                    v *= modulus * 1e9;
-            for (auto& v : s.alpha)
-                v *= expansion * 1e-6;
-            return s;
-        };
-        return {25, {sample(0, 1, 1), sample(60, .91, 1.1), sample(150, .65, 1.4)}};
+        return {25, [](double t) {
+            Matrix c {{{36, 7, 4, 0, 0, 3}, {7, 24, 3, 0, 0, 2}, {4, 3, 12, 0, 0, 0},
+                {0, 0, 0, 5, 1, 0}, {0, 0, 0, 1, 6, 0}, {3, 2, 0, 0, 0, 9}}};
+            double x = t / 150;
+            double scale = 1e9 * (1 - 17. / 120 * x - 5. / 24 * x * x);
+            for (auto& row : c)
+                for (double& v : row)
+                    v *= scale;
+            return c;
+        }, [](double t) {
+            double x = t / 150;
+            double a = 1e-6 * (1 + .15 * x + .25 * x * x);
+            return Voigt {13 * a, 19 * a, 40 * a, 0, 0, 4 * a};
+        }};
     }
 
     inline Material isotropic(double young, double nu, double alpha)
     {
         double mu = young / (2 * (1 + nu)), lambda = 2 * mu * nu / (1 - 2 * nu);
-        Sample s {0, {}, {alpha, alpha, alpha, 0, 0, 0}};
+        Matrix c {};
         for (int i = 0; i < 6; ++i) {
             if (i < 3)
                 for (int j = 0; j < 3; ++j)
-                    s.stiffness[i][j] = lambda;
-            s.stiffness[i][i] += i < 3 ? 2 * mu : mu;
+                    c[i][j] = lambda;
+            c[i][i] += i < 3 ? 2 * mu : mu;
         }
-        Sample end = s;
-        end.temperature = 150;
-        return {25, {s, end}};
+        return {25, [c](double) { return c; }, [alpha](double) { return Voigt {alpha, alpha, alpha}; }};
     }
 
-    inline Model grid(Index count, Vec lengths)
+    struct Layer {
+        Vec size; // mm, centred on the stack
+        Material material;
+    };
+
+    struct Density {
+        double xy, z; // target cells per mm
+    };
+
+    inline void subdivide(std::vector<double>& axis, double end, double density)
+    {
+        double start = axis.back();
+        int n = std::max(1, int(std::round((end - start) * density)));
+        for (int i = 1; i <= n; ++i)
+            axis.push_back(std::lerp(start, end, double(i) / n));
+    }
+
+    inline Model stack(const std::vector<Layer>& layers, Density density, double (*temperature)(double, double, double))
     {
         Model m;
-        for (int d = 0; d < 3; ++d)
-            for (int i = 0; i <= count[d]; ++i)
-                m.axes[d].push_back(lengths[d] * (double(i) / count[d]));
-        m.temperature.assign((count[0] + 1) * (count[1] + 1) * (count[2] + 1), 100);
-        m.region.assign(count[0] * count[1] * count[2], 0);
-        m.materials = {substrate(), isotropic(130e9, .28, 2.6e-6)};
+        auto& [x, y, z] = m.axes;
+        for (int d : {0, 1}) {
+            std::vector<double> cuts;
+            for (const auto& layer : layers) {
+                cuts.push_back(-layer.size[d] / 2);
+                cuts.push_back(layer.size[d] / 2);
+            }
+            std::sort(cuts.begin(), cuts.end());
+            auto& axis = m.axes[d];
+            axis.push_back(0);
+            for (double cut : cuts)
+                if (cut - cuts.front() > axis.back())
+                    subdivide(axis, cut - cuts.front(), density.xy);
+        }
+
+        z.push_back(0);
+        for (const auto& [size, material] : layers) {
+            int region = int(m.materials.size());
+            m.materials.push_back(material);
+            auto first = z.size();
+            subdivide(z, z.back() + size[2], density.z);
+            for (auto k = first; k < z.size(); ++k)
+                for (size_t j = 1; j < y.size(); ++j)
+                    for (size_t i = 1; i < x.size(); ++i) {
+                        bool inside = std::abs(x[i - 1] + x[i] - x.back()) < size[0]
+                            && std::abs(y[j - 1] + y[j] - y.back()) < size[1];
+                        m.region.push_back(inside ? region : -1);
+                    }
+        }
+        for (double h : z)
+            for (double v : y)
+                for (double u : x)
+                    m.temperature.push_back(temperature(u, v, h));
+        for (auto& axis : m.axes)
+            for (double& value : axis)
+                value *= .001;
         m.prescribed = [](Vec p) { return p[0] == 0 ? Vec {} : Vec {NAN, NAN, NAN}; };
         return m;
     }
 
-    // n subdivisions per millimetre in plane, one Q2 cell per layer.
-    inline Model make_case(const std::string& name, int n)
+    inline Model make_case(const std::string& name, const std::string& level)
     {
-        if (n < 1 || n > 32)
-            throw std::invalid_argument("Expected n in [1,32]");
+        static const std::array<std::string, 4> levels {"coarse", "mid", "fine", "finer"};
+        auto i = std::find(levels.begin(), levels.end(), level) - levels.begin();
+        if (i == levels.size())
+            throw std::invalid_argument("Expected coarse, mid, fine or finer");
+
+        auto silicon = isotropic(130e9, .28, 2.6e-6);
         if (name == "plate") {
-            auto m = grid({8 * n, 6 * n, 2}, {.008, .006, .001});
-            m.materials[0] = isotropic(70e9, .33, 23e-6);
-            std::fill(m.region.begin() + 48 * n * n, m.region.end(), 1);
-            return m;
+            constexpr Density mesh[] {{9.08, 9.08}, {11.7, 11.7}, {15.43, 14.8}, {20.6, 20.6}};
+            return stack({
+                {{8, 6, .50}, isotropic(70e9, .33, 23e-6)}, // aluminium
+                {{8, 6, .50}, silicon},
+            }, mesh[i], [](double, double, double) { return 100.; });
         }
-        if (name != "package")
-            throw std::invalid_argument("Expected plate or package");
-        const int nx = 14 * n, ny = 12 * n;
-        auto m = grid({nx, ny, 5}, {.014, .012, .00159});
-        m.axes[2] = {0, .0006, .00068, .00103, .00109, .00159};
-        m.materials.push_back(isotropic(8e9, .32, 28e-6)); // underfill
-        m.materials.push_back(isotropic(1e9, .38, 45e-6)); // TIM
-        m.materials.push_back(isotropic(110e9, .34, 17e-6)); // copper
-        constexpr int inset[] = {0, 2, 3, 4, 1};
-        constexpr int material[] = {0, 2, 1, 3, 4};
-        for (int k = 0; k < 5; ++k) {
-            int d = inset[k] * n;
-            for (int j = 0; j < ny; ++j)
-                for (int i = 0; i < nx; ++i)
-                    m.region[(k * ny + j) * nx + i] = i >= d && i < nx - d && j >= d && j < ny - d ? material[k] : -1;
+        if (name == "package") {
+            constexpr Density mesh[] {{5.7, 5.7}, {7.55, 6.9}, {9.3, 9.3}, {12.8, 12.8}};
+            return stack({
+                {{14, 12, .60}, substrate()},
+                {{10, 8, .08}, isotropic(8e9, .32, 28e-6)}, // underfill
+                {{8, 6, .35}, silicon},
+                {{6, 4, .06}, isotropic(1e9, .38, 45e-6)}, // TIM
+                {{12, 10, .50}, isotropic(110e9, .34, 17e-6)}, // copper
+            }, mesh[i], [](double x, double y, double z) {
+                double dx = x - 8, dy = y - 5, dz = z - 1.03;
+                return 45 + 65 * std::exp(-(dx * dx + dy * dy) / 9 - dz * dz);
+            });
         }
-        size_t a = 0;
-        for (double z : m.axes[2])
-            for (double y : m.axes[1])
-                for (double x : m.axes[0]) {
-                    double dx = x - .008, dy = y - .005, dz = z - .00103;
-                    m.temperature[a++] = 45 + 65 * std::exp(-(dx * dx + dy * dy) / 9e-6 - dz * dz / 1e-6);
-                }
-        return m;
+        throw std::invalid_argument("Expected plate or package");
     }
 
-    // Uniform rectangular bottom grid, so the two centred coordinates are orthogonal.
+    // Symmetric rectangular bottom grid, so the two centred coordinates are orthogonal.
     inline double warpage(const Model& m, const Result& r)
     {
         double xx = 0, yy = 0, xw = 0, yw = 0;

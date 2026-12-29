@@ -12,10 +12,10 @@ using namespace examples;
 int main(int argc, char** argv)
 try {
     if (argc != 3)
-        throw std::invalid_argument("Usage: scale plate|package n");
+        throw std::invalid_argument("Usage: scale plate|package coarse|mid|fine|finer");
     std::string kind = argv[1];
-    int n = std::stoi(argv[2]);
-    auto model = make_case(kind, n);
+    std::string level = argv[2];
+    auto model = make_case(kind, level);
     auto r = thermo::solve(model, 1e-7);
     int threads = 1;
 #ifdef _OPENMP
@@ -28,7 +28,7 @@ try {
     if (getrusage(RUSAGE_SELF, &usage) == 0)
         rss = usage.ru_maxrss / 1024.;
 #endif
-    std::cout << kind << ',' << n << ',' << threads << ',' << r.elements.size() << ',' << r.free_dofs << ','
+    std::cout << kind << ',' << level << ',' << threads << ',' << r.elements.size() << ',' << r.free_dofs << ','
               << r.iterations << ',' << r.residual << ',' << r.setup_seconds << ',' << r.solve_seconds << ',' << rss
               << ',' << warpage(model, r) << '\n';
 }

@@ -12,17 +12,10 @@ namespace thermo {
     using Matrix = std::array<Voigt, 6>;
     using Index = std::array<int, 3>;
 
-    struct Sample {
-        double temperature;
-        Matrix stiffness;
-        Voigt alpha; // instantaneous
-    };
-
     struct Material {
         double reference;
-        std::vector<Sample> table;
-        void validate() const;
-        Matrix stiffness(double t) const;
+        std::function<Matrix(double)> stiffness;
+        std::function<Voigt(double)> alpha; // instantaneous
         Voigt thermal_strain(double t) const;
     };
 

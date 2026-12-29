@@ -25,17 +25,17 @@ def main():
     env["OMP_DYNAMIC"] = "false"
     env["OMP_NUM_THREADS"] = env.get("OMP_NUM_THREADS") or "4"
 
-    def run(case, n):
-        subprocess.run([str(scale), case, str(n)], env=env, check=True)
+    def run(case, level):
+        subprocess.run([str(scale), case, level], env=env, check=True)
 
     print(
-        "case,n,thread_limit,cells,free_dofs,iterations,relative_residual,"
+        "case,level,thread_limit,cells,free_dofs,iterations,relative_residual,"
         "setup_s,solve_s,peak_MiB,warpage_um",
         flush=True,
     )
-    run("plate", 13)
-    for n in (6, 9, 12):
-        run("package", n)
+    for level in ("coarse", "mid", "fine", "finer"):
+        for case in ("plate", "package"):
+            run(case, level)
 
 
 if __name__ == "__main__":

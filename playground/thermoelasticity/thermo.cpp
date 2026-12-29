@@ -10,63 +10,34 @@
 namespace thermo {
     using namespace std;
 
-    void Material::validate() const
+    static void validate_stiffness(const Matrix& c)
     {
-        if (table.size() < 2 || !(reference >= table.front().temperature && reference <= table.back().temperature))
-            throw invalid_argument("Invalid temperature table or reference");
-        for (size_t k = 0; k < table.size(); ++k) {
-            const auto& [t, c, alpha] = table[k];
-            if (!isfinite(t) || (k && t <= table[k - 1].temperature))
-                throw invalid_argument("Temperatures must strictly increase");
-            Matrix l {};
-            for (int i = 0; i < 6; ++i) {
-                if (!isfinite(alpha[i]))
-                    throw invalid_argument("Invalid expansion coefficient");
-                for (int j = 0; j <= i; ++j) {
-                    if (!isfinite(c[i][j]) || c[i][j] != c[j][i])
-                        throw invalid_argument("Expected symmetric stiffness");
-                    double v = c[i][j];
-                    for (int p = 0; p < j; ++p)
-                        v -= l[i][p] * l[j][p];
-                    if (i == j && !(v > 0))
-                        throw invalid_argument("Stiffness is not positive definite");
-                    l[i][j] = i == j ? sqrt(v) : v / l[j][j];
-                }
+        Matrix l {};
+        for (int i = 0; i < 6; ++i) {
+            for (int j = 0; j <= i; ++j) {
+                if (!isfinite(c[i][j]) || c[i][j] != c[j][i])
+                    throw invalid_argument("Expected symmetric stiffness");
+                double v = c[i][j];
+                for (int p = 0; p < j; ++p)
+                    v -= l[i][p] * l[j][p];
+                if (i == j && !(v > 0))
+                    throw invalid_argument("Stiffness is not positive definite");
+                l[i][j] = i == j ? sqrt(v) : v / l[j][j];
             }
         }
     }
 
-    Matrix Material::stiffness(double t) const
-    {
-        if (!(t >= table.front().temperature && t <= table.back().temperature))
-            throw out_of_range("Temperature outside material table");
-        auto b = lower_bound(
-            table.begin() + 1, table.end(), t, [](const Sample& s, double x) { return s.temperature < x; });
-        const auto& a = *(b - 1);
-        double f = (t - a.temperature) / (b->temperature - a.temperature);
-        Matrix c;
-        for (int i = 0; i < 6; ++i)
-            for (int j = 0; j < 6; ++j)
-                c[i][j] = lerp(a.stiffness[i][j], b->stiffness[i][j], f);
-        return c;
-    }
-
     Voigt Material::thermal_strain(double t) const
     {
-        if (!(t >= table.front().temperature && t <= table.back().temperature))
-            throw out_of_range("Temperature outside material table");
-        Voigt strain {};
-        for (size_t k = 1; k < table.size(); ++k) {
-            const auto& a = table[k - 1];
-            const auto& b = table[k];
-            double x = max(min(t, reference), a.temperature);
-            double y = min(max(t, reference), b.temperature);
-            if (x >= y)
-                continue;
-            // Midpoint integration is exact on each linear CTE segment.
-            double f = ((x + y) * 0.5 - a.temperature) / (b.temperature - a.temperature);
-            for (int j = 0; j < 6; ++j)
-                strain[j] += (t < reference ? x - y : y - x) * lerp(a.alpha[j], b.alpha[j], f);
+        // Two-point Gauss integration is exact through cubic CTE laws.
+        double h = (t - reference) / 2;
+        auto left = alpha(reference + h * (1 - sqrt(1. / 3)));
+        auto right = alpha(reference + h * (1 + sqrt(1. / 3)));
+        Voigt strain;
+        for (int i = 0; i < 6; ++i) {
+            strain[i] = h * (left[i] + right[i]);
+            if (!isfinite(strain[i]))
+                throw invalid_argument("Invalid thermal strain");
         }
         return strain;
     }
@@ -328,7 +299,8 @@ namespace thermo {
             void setup(const Model& model)
             {
                 for (const auto& m : model.materials)
-                    m.validate();
+                    if (!isfinite(m.reference) || !m.stiffness || !m.alpha)
+                        throw invalid_argument("Invalid material");
                 Index n;
                 for (int d = 0; d < 3; ++d) {
                     const auto& axis = model.axes[d];
@@ -351,12 +323,11 @@ namespace thermo {
                             int region = model.region[cursor++];
                             if (region == -1)
                                 continue;
-                            const auto& law = model.materials.at(region);
                             array<double, 8> t;
                             for (int a = 0; a < 8; ++a) {
                                 t[a] = model.temperature[id({i + a % 2, j + a / 2 % 2, k + a / 4}, n)];
-                                if (!(t[a] >= law.table.front().temperature && t[a] <= law.table.back().temperature))
-                                    throw out_of_range("Vertex outside material temperature range");
+                                if (!isfinite(t[a]))
+                                    throw out_of_range("Invalid vertex temperature");
                             }
                             Element e {};
                             e.region = region;
@@ -409,7 +380,7 @@ namespace thermo {
             void assemble(size_t k, const Model& model)
             {
                 const auto& e = result.elements[k];
-                const auto& law = model.materials[e.region];
+                const auto& law = model.materials.at(e.region);
                 auto h = size_of(result, e);
                 Vec inv = data[k].inv = {1 / h[0], 1 / h[1], 1 / h[2]};
                 array<double, 8> t;
@@ -423,6 +394,7 @@ namespace thermo {
                     double temp = interpolate(t, p);
                     auto& c = data[k].weighted[q];
                     c = law.stiffness(temp);
+                    validate_stiffness(c);
                     for (auto& row : c)
                         for (double& v : row)
                             v *= rule[q].weight * h[0] * h[1] * h[2];
