@@ -4,6 +4,7 @@
 #include <Eigen/Dense>
 #include <algorithm>
 #include <chrono>
+#include <memory>
 #include <cmath>
 #include <stdexcept>
 
@@ -92,6 +93,29 @@ namespace thermo {
             return h;
         }
 
+        using Jacobian = Eigen::Matrix3d;
+        Jacobian inverse_map(const Result& r, const Element& e, const Local& g, double& det)
+        {
+            Jacobian j = Jacobian::Zero();
+            Eigen::Map<const Eigen::Vector3d> origin(r.points[e.nodes[0]].data());
+            for (int a = 0; a < 27; ++a) {
+                Eigen::Map<const Eigen::Vector3d> point(r.points[e.nodes[a]].data());
+                j.noalias() += (point - origin) * Eigen::Map<const Eigen::RowVector3d>(g[a].data());
+            }
+            det = j.determinant();
+            if (!(det > 0 && isfinite(det)))
+                throw invalid_argument("Nonpositive or invalid element Jacobian");
+            return j.inverse().transpose();
+        }
+
+        template <size_t N> void transform_gradients(array<Vec, N>& g, const Jacobian& map)
+        {
+            for (auto& a : g) {
+                Eigen::Map<Eigen::Vector3d> v(a.data());
+                v = map * v;
+            }
+        }
+
         struct Kernel {
             static Voigt multiply(const Matrix& c, const Voigt& v)
             {
@@ -131,6 +155,7 @@ namespace thermo {
             struct Cell {
                 Vec inv;
                 array<Matrix, 27> weighted;
+                unique_ptr<array<Jacobian, 27>> maps;
             };
 
             vector<Cell> data;
@@ -138,8 +163,13 @@ namespace thermo {
             array<Local, 27> gradients;
             void apply_cell(const Cell& cell, const Local& local, Local& f) const
             {
+                Local mapped;
                 for (int q = 0; q < 27; ++q) {
-                    const auto& g = gradients[q];
+                    if (cell.maps) {
+                        mapped = gradients[q];
+                        transform_gradients(mapped, (*cell.maps)[q]);
+                    }
+                    const auto& g = cell.maps ? mapped : gradients[q];
                     auto s = multiply(cell.weighted[q], strain(local, g, cell.inv));
                     scatter_stress(f, g, s, cell.inv);
                 }
@@ -173,15 +203,18 @@ namespace thermo {
                             const auto& e = result.elements[k];
                             int ids[8];
                             for (int a = 0; a < 8; ++a)
-                                ids[a] = e.nodes[2 * (a & 1) + 6 * ((a >> 1) & 1) + 18 * (a >> 2)];
+                                ids[a] = e.nodes[detail::corners[a]];
                             Eigen::Matrix<double, 24, 24> local = Eigen::Matrix<double, 24, 24>::Zero();
                             Eigen::Matrix<double, 6, 24> b;
                             for (int q = 0; q < 27; ++q) {
+                                auto grad = ref[q];
+                                if (cell.maps)
+                                    transform_gradients(grad, (*cell.maps)[q]);
                                 b.setZero();
                                 for (int a = 0; a < 8; ++a)
                                     for (int i = 0; i < 3; ++i)
                                         for (int j = 0; j < 3; ++j)
-                                            b(v[i][j], 3 * a + i) = ref[q][a][j] * cell.inv[j];
+                                            b(v[i][j], 3 * a + i) = grad[a][j] * cell.inv[j];
                                 Eigen::Map<const Eigen::Matrix<double, 6, 6, Eigen::RowMajor>> c(
                                     cell.weighted[q][0].data());
                                 Eigen::Matrix<double, 6, 24> cb = c * b;
@@ -210,6 +243,13 @@ namespace thermo {
                         int k = group[k0];
                         const auto& cell = data[k];
                         const auto& nodes = result.elements[k].nodes;
+                        array<Local, 27> mapped;
+                        if (cell.maps) {
+                            mapped = gradients;
+                            for (int q = 0; q < 27; ++q)
+                                transform_gradients(mapped[q], (*cell.maps)[q]);
+                        }
+                        const auto& physical = cell.maps ? mapped : gradients;
                         for (int a = 0; a < 27; ++a) {
                             std::array<Vec, 3> block[4] {};
                             int pick[4] = {a}, count = 1;
@@ -221,7 +261,7 @@ namespace thermo {
                             for (int component = 0; component < 3; ++component) {
                                 Vec accum[4] {};
                                 for (int q = 0; q < 27; ++q) {
-                                    const auto& g = gradients[q];
+                                    const auto& g = physical[q];
                                     double x = g[a][0] * cell.inv[0], y = g[a][1] * cell.inv[1],
                                            z = g[a][2] * cell.inv[2];
                                     Voigt v = component == 0 ? Voigt {x, 0, 0, 0, z, y}
@@ -291,7 +331,7 @@ namespace thermo {
             Result result;
             Field rhs;
             Index fine;
-            vector<Index> logical;
+            vector<int> order;
 
             array<vector<int>, 8> colors;
             const array<Basis, 27> rule = basis(true);
@@ -312,7 +352,8 @@ namespace thermo {
                     n[d] = int(axis.size());
                     fine[d] = 2 * n[d] - 1;
                 }
-                if (model.temperature.size() != static_cast<size_t>(n[0]) * n[1] * n[2]
+                if ((!model.vertices.empty() && model.vertices.size() != model.temperature.size())
+                    || model.temperature.size() != static_cast<size_t>(n[0]) * n[1] * n[2]
                     || model.region.size() != static_cast<size_t>(n[0] - 1) * (n[1] - 1) * (n[2] - 1))
                     throw invalid_argument("Mismatched grid data");
                 vector<int> ids(static_cast<size_t>(fine[0]) * fine[1] * fine[2], -1);
@@ -336,12 +377,19 @@ namespace thermo {
                                 int& node = ids[id({2 * i + x, 2 * j + y, 2 * k + z}, fine)];
                                 if (node < 0) {
                                     node = int(result.points.size());
-                                    logical.push_back({2 * i + x, 2 * j + y, 2 * k + z});
                                     Vec p, local {0.5 * x, 0.5 * y, 0.5 * z};
                                     Index base {i, j, k};
                                     for (int d = 0; d < 3; ++d) {
-                                        const auto& axis = model.axes[d];
-                                        p[d] = lerp(axis[base[d]], axis[base[d] + 1], local[d]);
+                                        if (model.vertices.empty()) {
+                                            const auto& axis = model.axes[d];
+                                            p[d] = lerp(axis[base[d]], axis[base[d] + 1], local[d]);
+                                        }
+                                        else {
+                                            array<double, 8> values;
+                                            for (int b = 0; b < 8; ++b)
+                                                values[b] = model.vertices[id({i + b % 2, j + b / 2 % 2, k + b / 4}, n)][d];
+                                            p[d] = interpolate(values, local);
+                                        }
                                     }
                                     result.points.push_back(p);
                                     result.temperature.push_back(interpolate(t, local));
@@ -351,6 +399,9 @@ namespace thermo {
                             colors[i % 2 + 2 * (j % 2) + 4 * (k % 2)].push_back(int(result.elements.size()));
                             result.elements.push_back(e);
                         }
+                for (int i : ids)
+                    if (i >= 0)
+                        order.push_back(i);
                 if (result.elements.empty())
                     throw invalid_argument("Empty mesh");
                 for (int q = 0; q < 27; ++q)
@@ -382,10 +433,13 @@ namespace thermo {
                 const auto& e = result.elements[k];
                 const auto& law = model.materials.at(e.region);
                 auto h = size_of(result, e);
-                Vec inv = data[k].inv = {1 / h[0], 1 / h[1], 1 / h[2]};
+                auto& cell = data[k];
+                if (!model.vertices.empty())
+                    cell.maps = make_unique<array<Jacobian, 27>>();
+                cell.inv = cell.maps ? Vec {1, 1, 1} : Vec {1 / h[0], 1 / h[1], 1 / h[2]};
                 array<double, 8> t;
                 for (int a = 0; a < 8; ++a)
-                    t[a] = result.temperature[e.nodes[2 * (a % 2) + 6 * (a / 2 % 2) + 18 * (a / 4)]];
+                    t[a] = result.temperature[e.nodes[detail::corners[a]]];
                 Local load {};
                 for (int q = 0; q < 27; ++q) {
                     Vec p;
@@ -395,11 +449,17 @@ namespace thermo {
                     auto& c = data[k].weighted[q];
                     c = law.stiffness(temp);
                     validate_stiffness(c);
+                    double det = h[0] * h[1] * h[2];
+                    auto g = rule[q].gradient;
+                    if (cell.maps) {
+                        auto& map = (*cell.maps)[q];
+                        map = inverse_map(result, e, g, det);
+                        transform_gradients(g, map);
+                    }
                     for (auto& row : c)
                         for (double& v : row)
-                            v *= rule[q].weight * h[0] * h[1] * h[2];
-                    const auto& g = rule[q].gradient;
-                    scatter_stress(load, g, multiply(c, law.thermal_strain(temp)), inv);
+                            v *= cell.maps ? rule[q].weight * det : rule[q].weight * h[0] * h[1] * h[2];
+                    scatter_stress(load, g, multiply(c, law.thermal_strain(temp)), cell.inv);
                 }
                 for (int a = 0; a < 27; ++a)
                     for (int j = 0; j < 3; ++j)
@@ -428,7 +488,7 @@ namespace thermo {
         auto& result = sys.result;
         auto& u = result.displacement;
         detail::Preconditioner preconditioner(
-            result.points, sys.logical, sys.fine, sys.active,
+            result.points, sys.order, result.elements, sys.active,
             [&](const Field& x, Field& y) { sys.Kernel::apply(result, sys.colors, x, y); },
             [&](const detail::Emit& f) { sys.fine_blocks(result, sys.colors, f); },
             [&](const detail::Q1Emit& f) { sys.q1_blocks(result, sys.colors, f); }, coarsest_dofs);
@@ -493,7 +553,13 @@ namespace thermo {
         array<Voigt, 27> s;
         for (int a = 0; a < 27; ++a) {
             double t = r.temperature[e.nodes[a]];
-            auto v = Kernel::strain(u, nodal[a].gradient, {1 / h[0], 1 / h[1], 1 / h[2]});
+            auto g = nodal[a].gradient;
+            double det;
+            if (!model.vertices.empty()) {
+                transform_gradients(g, inverse_map(r, e, g, det));
+                h = {1, 1, 1};
+            }
+            auto v = Kernel::strain(u, g, {1 / h[0], 1 / h[1], 1 / h[2]});
             auto th = mat.thermal_strain(t);
             for (int j = 0; j < 6; ++j)
                 v[j] -= th[j];

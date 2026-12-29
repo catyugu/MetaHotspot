@@ -25,6 +25,7 @@ namespace thermo {
         std::vector<int> region; // cells, x fastest, -1 for void
         std::vector<Material> materials;
         std::function<Vec(Vec)> prescribed; // NaN for free components
+        std::vector<Vec> vertices; // Optional physical Q1 vertices in the same order as temperature.
     };
 
     struct Element {

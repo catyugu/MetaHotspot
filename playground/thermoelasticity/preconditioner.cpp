@@ -28,7 +28,7 @@ namespace thermo::detail {
             int off, k;
         };
         struct Vertex {
-            Index cell;
+            int begin = 0, end = 0;
             int fine;
             std::array<int, 3> dof;
         };
@@ -54,20 +54,11 @@ namespace thermo::detail {
         mutable Field work, tmp;
         std::vector<Vertex> vertices;
         std::vector<Stencil> stencils;
-        std::vector<int> layout;
-        Index fine;
+        std::vector<int> incident;
         int nc = 0;
         std::vector<Level> levels;
         std::vector<LevelStats> stats;
         Eigen::SimplicialLDLT<S> chol;
-        static int off(Index a, Index n) { return a[0] + n[0] * (a[1] + n[1] * a[2]); }
-        static bool inside(Index a, Index n)
-        {
-            for (int d = 0; d < 3; ++d)
-                if (a[d] < 0 || a[d] >= n[d])
-                    return false;
-            return true;
-        }
         static void prepare(Level& h)
         {
             h.omega = getenv("SOR") ? atof(getenv("SOR")) : 1.;
@@ -167,19 +158,10 @@ namespace thermo::detail {
             for (int v = 0; v < int(vertices.size()); ++v) {
                 const auto& p = vertices[v];
                 V b = V::Zero();
-                Index a {2 * p.cell[0], 2 * p.cell[1], 2 * p.cell[2]};
-                for (int z = -1; z <= 1; ++z)
-                    for (int y = -1; y <= 1; ++y)
-                        for (int x = -1; x <= 1; ++x) {
-                            Index n {a[0] + x, a[1] + y, a[2] + z};
-                            if (!inside(n, fine))
-                                continue;
-                            int i = layout[off(n, fine)];
-                            if (i < 0)
-                                continue;
-                            double w = std::ldexp(1., -(abs(x) + abs(y) + abs(z)));
-                            b.noalias() += w * Eigen::Map<const V>(r[i].data());
-                        }
+                for (int j = p.begin; j < p.end; ++j) {
+                    int i = incident[j];
+                    b.noalias() += Eigen::Map<const V>(r[i].data()) / stencils[i].count;
+                }
                 for (int c = 0; c < 3; ++c)
                     if (p.dof[c] >= 0)
                         q[p.dof[c]] = b[c];
@@ -381,26 +363,22 @@ namespace thermo::detail {
         static constexpr double q2_omega = 2.0 / 3.0;
         FreeMask active;
         mutable Field residual, correction;
-        Data(const std::vector<Vec>& p, const std::vector<Index>& a, Index nn, const FreeMask& free, const Mul& A,
+        Data(const std::vector<Vec>& p, const std::vector<int>& order, const std::vector<Element>& elements, const FreeMask& free, const Mul& A,
             const Blocks& blocks, const Q1Blocks& quadrature, int coarsest_dofs)
-            : fine(nn), stiffness(A), active(free), residual(p.size()), correction(p.size())
+            : stiffness(A), active(free), residual(p.size()), correction(p.size())
         {
             using namespace std;
             const int n = p.size();
             if (coarsest_dofs < 1)
                 throw invalid_argument("coarsest_dofs must be positive");
-            layout.assign(nn[0] * nn[1] * nn[2], -1);
-            for (int i = 0; i < n; ++i)
-                layout[off(a[i], nn)] = i;
             work.resize(n);
             tmp.resize(n);
             factor.resize(n);
             inv.resize(n);
             {
-                vector<int> order;
-                for (int i : layout)
-                    if (i >= 0)
-                        order.push_back(i);
+                vector<int> rank(n);
+                for (int i = 0; i < n; ++i)
+                    rank[order[i]] = i;
                 struct Coupling {
                     int lo = -1;
                     M L = M::Zero();
@@ -408,7 +386,7 @@ namespace thermo::detail {
                 vector<array<Coupling, 3>> e(n);
                 vector<M> D(n, M::Zero());
                 blocks([&](int i, int j, int d, const array<Vec, 3>& b) {
-                    bool reverse = d >= 0 && a[i][d] < a[j][d];
+                    bool reverse = d >= 0 && rank[i] < rank[j];
                     int hi = reverse ? j : i, lo = reverse ? i : j;
                     if (d >= 0)
                         e[hi][d].lo = lo;
@@ -448,37 +426,46 @@ namespace thermo::detail {
                 }
                 vector<M>().swap(D);
             }
-            Index coarse {(nn[0] + 1) / 2, (nn[1] + 1) / 2, (nn[2] + 1) / 2};
-            vector<int> low(coarse[0] * coarse[1] * coarse[2], -1);
-            for (int i : layout)
-                if (i >= 0 && ((a[i][0] | a[i][1] | a[i][2]) & 1) == 0) {
-                    Index g {a[i][0] / 2, a[i][1] / 2, a[i][2] / 2};
-                    low[off(g, coarse)] = vertices.size();
-                    vertices.push_back({g, i, {0, 0, 0}});
+            // Q1 shape functions at the 27 reference nodes have equal nonzero weights.
+            vector<int> vertex_at_fine(n, -1);
+            for (const auto& e : elements)
+                for (int a : corners)
+                    vertex_at_fine[e.nodes[a]] = 0;
+            for (int i : order)
+                if (vertex_at_fine[i] == 0) {
+                    vertex_at_fine[i] = int(vertices.size());
+                    vertices.push_back({0, 0, i, {}});
                 }
             stencils.resize(n);
-            for (int i = 0; i < n; ++i) {
-                auto& s = stencils[i];
-                Index g {a[i][0] / 2, a[i][1] / 2, a[i][2] / 2};
-                for (int z = 0; z <= (a[i][2] & 1); ++z)
-                    for (int y = 0; y <= (a[i][1] & 1); ++y)
-                        for (int x = 0; x <= (a[i][0] & 1); ++x) {
-                            Index j {g[0] + x, g[1] + y, g[2] + z};
-                            if (!inside(j, coarse) || low[off(j, coarse)] < 0)
-                                throw runtime_error("Q1 vertex missing");
-                            int v = low[off(j, coarse)];
-                            s.vertices[s.count++] = v;
-                            for (int c = 0; c < 3; ++c)
-                                if (!free[i][c])
-                                    vertices[v].dof[c] = -1;
-                        }
+            for (const auto& e : elements)
+                for (int a = 0; a < 27; ++a) {
+                    int i = e.nodes[a];
+                    auto& s = stencils[i];
+                    if (s.count)
+                        continue;
+                    for (int b : corners) {
+                        if (abs(a % 3 - b % 3) > 1 || abs(a / 3 % 3 - b / 3 % 3) > 1 || abs(a / 9 - b / 9) > 1)
+                            continue;
+                        int v = vertex_at_fine[e.nodes[b]];
+                        s.vertices[s.count++] = v;
+                        ++vertices[v].end;
+                        for (int c = 0; c < 3; ++c)
+                            if (!free[i][c])
+                                vertices[v].dof[c] = -1;
+                    }
+                }
+            int total = 0;
+            for (auto& v : vertices) {
+                total += v.end;
+                v.begin = v.end = total;
             }
+            incident.resize(total);
+            for (int i = n - 1; i >= 0; --i)
+                for (int k = 0; k < stencils[i].count; ++k)
+                    incident[--vertices[stencils[i].vertices[k]].begin] = i;
             vector<Group> ag;
-            vector<int> vertex_at_fine(n, -1);
-            for (int v = 0; v < int(vertices.size()); ++v) {
-                auto& g = vertices[v];
+            for (auto& g : vertices) {
                 int start = nc;
-                vertex_at_fine[g.fine] = v;
                 for (int& j : g.dof)
                     if (j >= 0)
                         j = nc++;
@@ -491,23 +478,20 @@ namespace thermo::detail {
                 throw runtime_error("Q1 coarse space empty with current constraints");
             size_t nnz = 0;
             auto columns = [&](auto fn) {
+                vector<int> ids;
                 for (const auto& v : vertices) {
-                    vector<int> ids;
-                    const auto& g = v.cell;
-                    for (int z = -1; z <= 1; ++z)
-                        for (int y = -1; y <= 1; ++y)
-                            for (int x = -1; x <= 1; ++x) {
-                                Index a {g[0] + x, g[1] + y, g[2] + z};
-                                if (!inside(a, coarse))
-                                    continue;
-                                int j = low[off(a, coarse)];
-                                if (j < 0)
-                                    continue;
-                                for (int d : vertices[j].dof)
+                    ids.clear();
+                    // The cell center references exactly its eight corners.
+                    for (int j = v.begin; j < v.end; ++j) {
+                        const auto& s = stencils[incident[j]];
+                        if (s.count == 8)
+                            for (int w : s.vertices)
+                                for (int d : vertices[w].dof)
                                     if (d >= 0)
                                         ids.push_back(d);
-                            }
-                    // Lexicographic logical lattice walk above is precisely global dof order.
+                    }
+                    sort(ids.begin(), ids.end());
+                    ids.erase(unique(ids.begin(), ids.end()), ids.end());
                     for (int c : v.dof)
                         if (c >= 0)
                             fn(c, lower_bound(ids.begin(), ids.end(), c), ids.end());
@@ -618,10 +602,10 @@ namespace thermo::detail {
                 Eigen::Map<V>(z[i].data()) += Eigen::Map<const V>(correction[i].data());
         }
     };
-    Preconditioner::Preconditioner(const std::vector<Vec>& points, const std::vector<Index>& logical_nodes,
-        Index extent, const FreeMask& free, const std::function<void(const Field&, Field&)>& apply,
+    Preconditioner::Preconditioner(const std::vector<Vec>& points, const std::vector<int>& order,
+        const std::vector<Element>& elements, const FreeMask& free, const std::function<void(const Field&, Field&)>& apply,
         const Blocks& blocks, const Q1Blocks& quadrature, int coarsest_dofs)
-        : data(std::make_unique<Data>(points, logical_nodes, extent, free, apply, blocks, quadrature, coarsest_dofs))
+        : data(std::make_unique<Data>(points, order, elements, free, apply, blocks, quadrature, coarsest_dofs))
     {
     }
     const std::vector<LevelStats>& Preconditioner::hierarchy() const { return data->stats; }
