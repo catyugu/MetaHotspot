@@ -17,7 +17,9 @@ def main():
         default=default,
         help="path to the scale executable (default: %(default)s)",
     )
-    scale = parser.parse_args().scale.resolve()
+    parser.add_argument("--tol", help="relative PCG tolerance (default 1e-3)")
+    args = parser.parse_args()
+    scale = args.scale.resolve()
     if not scale.is_file():
         parser.error(f"scale executable not found: {scale}")
 
@@ -26,7 +28,10 @@ def main():
     env["OMP_NUM_THREADS"] = env.get("OMP_NUM_THREADS") or "4"
 
     def run(case, level):
-        subprocess.run([str(scale), case, level], env=env, check=True)
+        command = [str(scale), case, level, "--csv"]
+        if args.tol is not None:
+            command.extend(["--tol", args.tol])
+        subprocess.run(command, env=env, check=True)
 
     print(
         "case,level,thread_limit,cells,free_dofs,iterations,relative_residual,"

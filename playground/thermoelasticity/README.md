@@ -18,6 +18,10 @@ Visual Studio 多配置构建使用 `build/Release/examples.exe` 和
 
 ## 算例
 
+`scale` 和 `examples` 默认显示层次与求解报告。PCG 默认相对容差为 `1e-3`，可追加 `--tol 1e-7` 调整，取值在 (0, 1) 内。
+`scale --csv` 输出单行数据，`python benchmark/run.py --tol 1e-7` 为所有档位传递同一容差。
+Grid complexity 以 Q2 为起点，AMG grid complexity 以 Q1 为起点，均包含最粗层。
+
 [examples/main.cpp](examples/main.cpp) 默认运行两个 coarse 算例，可指定算例名和可选档位。
 输出到当前目录的`算例-档位.vtu`，重复执行会覆盖。几何和材料为合成数据。
 

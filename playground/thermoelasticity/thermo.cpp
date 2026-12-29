@@ -432,6 +432,7 @@ namespace thermo {
             [&](const Field& x, Field& y) { sys.Kernel::apply(result, sys.colors, x, y); },
             [&](const detail::Emit& f) { sys.fine_blocks(result, sys.colors, f); },
             [&](const detail::Q1Emit& f) { sys.q1_blocks(result, sys.colors, f); }, coarsest_dofs);
+        result.hierarchy = preconditioner.hierarchy();
         auto ready = Clock::now();
         result.setup_seconds = chrono::duration<double>(ready - start).count();
         Field r(u.size()), p(u.size()), ap(u.size()), z(u.size());

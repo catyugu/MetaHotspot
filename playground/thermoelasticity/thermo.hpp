@@ -32,7 +32,14 @@ namespace thermo {
         int region;
     };
 
+    inline constexpr double default_tolerance = 1e-3;
+
+    struct LevelStats {
+        std::size_t dofs, lower_nnz, prolongation_nnz;
+    };
+
     struct Result {
+        std::vector<LevelStats> hierarchy; // Q1 through the direct solve
         std::vector<Element> elements;
         std::vector<Vec> points, displacement;
         std::vector<double> temperature;
@@ -41,7 +48,7 @@ namespace thermo {
         double residual = 0, setup_seconds = 0, solve_seconds = 0;
     };
 
-    Result solve(const Model& model, double tolerance = 1e-8, int limit = 10000, int coarsest_dofs = 5000);
+    Result solve(const Model& model, double tolerance = default_tolerance, int limit = 10000, int coarsest_dofs = 5000);
     std::array<Voigt, 27> stress(const Model& model, const Result& result, const Element& e);
     void write_vtu(const std::string& path, const Model& model, const Result& result);
 } // namespace thermo

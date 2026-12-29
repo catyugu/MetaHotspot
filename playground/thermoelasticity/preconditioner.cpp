@@ -58,6 +58,7 @@ namespace thermo::detail {
         Index fine;
         int nc = 0;
         std::vector<Level> levels;
+        std::vector<LevelStats> stats;
         Eigen::SimplicialLDLT<S> chol;
         static int off(Index a, Index n) { return a[0] + n[0] * (a[1] + n[1] * a[2]); }
         static bool inside(Index a, Index n)
@@ -488,7 +489,6 @@ namespace thermo::detail {
             }
             if (nc == 0)
                 throw runtime_error("Q1 coarse space empty with current constraints");
-            std::cerr << "Q1 vertices " << vertices.size() << " free DOFs " << nc << "\n";
             size_t nnz = 0;
             auto columns = [&](auto fn) {
                 for (const auto& v : vertices) {
@@ -569,8 +569,7 @@ namespace thermo::detail {
                 h.A.swap(H);
                 h.blocks.swap(ag);
                 coarsen(h, ag);
-                std::cerr << "AMG " << h.A.rows() << " lower nnz " << h.A.nonZeros() << " P nnz " << h.P.nonZeros()
-                          << " coarse " << h.P.cols() << "\n";
+                stats.push_back({size_t(h.A.rows()), size_t(h.A.nonZeros()), size_t(h.P.nonZeros())});
                 S product = h.A.selfadjointView<Eigen::Lower>() * h.P;
                 H = h.P.transpose() * product;
                 H.prune([](int r, int c, double v) { return r >= c && v != 0.; });
@@ -578,6 +577,7 @@ namespace thermo::detail {
                 H.data().squeeze();
                 prepare(h);
             }
+            stats.push_back({size_t(H.rows()), 0, 0});
             chol.compute(H);
             if (chol.info() != Eigen::Success || (chol.vectorD().array() <= 0).any())
                 throw runtime_error("coarsest not SPD");
@@ -624,6 +624,7 @@ namespace thermo::detail {
         : data(std::make_unique<Data>(points, logical_nodes, extent, free, apply, blocks, quadrature, coarsest_dofs))
     {
     }
+    const std::vector<LevelStats>& Preconditioner::hierarchy() const { return data->stats; }
     Preconditioner::~Preconditioner() = default;
     void Preconditioner::apply(const Field& r, Field& z) const { data->apply(r, z); }
 }

@@ -28,3 +28,8 @@ add_executable(examples examples/main.cpp)
 target_link_libraries(examples PRIVATE thermo)
 add_executable(scale benchmark/scale.cpp)
 target_link_libraries(scale PRIVATE thermo)
+
+if(MSVC)
+    target_compile_options(examples PRIVATE /utf-8)
+    target_compile_options(scale PRIVATE /utf-8)
+endif()
