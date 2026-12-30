@@ -1,0 +1,7 @@
+<Mechanics>
+    <Material name="solid" reference="300" E="1e11" nu="0.25" alpha="1e-5"/>
+    <Fix min="0 0 0" max="0 1 1" ux="0"/>
+    <Fix min="2 0 0" max="2 1 1" ux="0"/>
+    <Fix min="0 0 0" max="2 0 1" uy="0"/>
+    <Fix min="0 0 0" max="2 1 0" uz="0"/>
+</Mechanics>

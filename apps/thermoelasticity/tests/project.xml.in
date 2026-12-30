@@ -1,0 +1,35 @@
+<Structure xmlns:i="http://www.w3.org/2001/XMLSchema-instance" xmlns:a="urn:pta">
+    <StudyType>@study@</StudyType>
+    <LengthUnit>Mm</LengthUnit>
+    <InitialTemperature>300</InitialTemperature>
+    <TransientStudyDuration>1.5</TransientStudyDuration>
+    <TransientStudyTimeStep>1</TransientStudyTimeStep>
+    @boundary@
+    <Materials>
+        <Entry><Key>solid</Key><Value>
+            <ThermalConductivity>10</ThermalConductivity>
+            <Density>1000</Density>
+            <SpecificHeatCapacity>1000</SpecificHeatCapacity>
+            <FluidMaterial>false</FluidMaterial>
+        </Value></Entry>
+    </Materials>
+    <Layers><Layer>
+        <ThicknessExpression>1</ThicknessExpression>
+        <XOffsetExpression>0</XOffsetExpression><YOffsetExpression>0</YOffsetExpression>
+        <Blocks><Block>
+            <Name>bar</Name><MaterialName>solid</MaterialName>
+            <VolumetricHeatSource>@power@</VolumetricHeatSource>
+            <XOffsetExpression>0</XOffsetExpression><YOffsetExpression>0</YOffsetExpression>
+            <AllRects><Rect>
+                <Add_sub>true</Add_sub>
+                <XExpression>0</XExpression><YExpression>0</YExpression>
+                <WidthExpression>3</WidthExpression><HeightExpression>2</HeightExpression>
+            </Rect></AllRects>
+        </Block></Blocks>
+    </Layer></Layers>
+    <GeneratedMesh>
+        <XArray><double>0</double><double>1</double><double>3</double></XArray>
+        <YArray><double>0</double><double>2</double></YArray>
+        <ZArray><double>0</double><double>1</double></ZArray>
+    </GeneratedMesh>
+</Structure>
