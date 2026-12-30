@@ -2,21 +2,17 @@
 
 本目录保存停止维护的实验代码与历史判断，不作为当前研究的依赖、运行入口或验收基准。
 
-| 工作区                     | 封存日期   | 状态                                                                |
-| -------------------------- | ---------- | ------------------------------------------------------------------- |
-| `adaptive_bci_sampling/`   | 2026-10-18 | 全场误差与参数采样路线封存，不再启用                                |
-| `dtdm/`                    | 2026-10-20 | ASP-DAC 2026 DTDM 复现封存，不再维护                                |
-| `hdim/`                    | 2026-10-20 | ISEDA 2025 层级分解复现封存，不再维护                               |
-| `nonlinear_interface_rom/` | 2026-10-26 | 瞬态非线性界面 ROM 沙箱封存，结论保留、代码不再维护                 |
-| `cms_prototype/`           | 2026-10-28 | 带空腔封装的部件 ROM + TIM/lid FOM 原型封存，结论保留、代码不再维护 |
-| [`interface_nc_correction/`](interface_nc_correction/) | 2026-11-19 | 非共形界面研究的历史入口；旧耦合原型及依赖脚本已删除 |
-| [`simple_erom_case1/`](simple_erom_case1/) | 2026-11-19 | 保留简单立方体 FloTHERM 导出、独立读取脚本及对比基线 |
+| 工作区                                                 | 封存日期   | 状态                                                                |
+| ------------------------------------------------------ | ---------- | ------------------------------------------------------------------- |
+| `adaptive_bci_sampling/`                               | 2026-10-18 | 全场误差与参数采样路线封存，不再启用                                |
+| `nonlinear_interface_rom/`                             | 2026-10-26 | 瞬态非线性界面 ROM 沙箱封存，结论保留、代码不再维护                 |
+| `cms_prototype/`                                       | 2026-10-28 | 带空腔封装的部件 ROM + TIM/lid FOM 原型封存，结论保留、代码不再维护 |
+| [`interface_nc_correction/`](interface_nc_correction/) | 2026-11-19 | 非共形界面研究的历史入口；旧耦合原型及依赖脚本已删除                |
+| [`simple_erom_case1/`](simple_erom_case1/)             | 2026-11-19 | 保留简单立方体 FloTHERM 导出、独立读取脚本及对比基线                |
 
 `simple_erom_case1/` 中依赖旧 Python 耦合接口的实验脚本已删除；参考几何、FloTHERM 导出、独立读取脚本 `demonstrate_current_erom.py` 与对比基线保留。
 
 `adaptive_bci_sampling/` 从提交 `c776a7552366b322ad1cd043dff622c7e449dba6` 原样迁入。内部 README 的“维护中”状态、运行命令和旧路径属于历史记录，不代表当前维护承诺；迁移后不修补其运行环境或路径。
-
-`dtdm/` 与 `hdim/` 从 `playground/` 根目录原样迁入，并已从 `playground/CMakeLists.txt` 移除 `add_subdirectory`，构建系统中不再存在 `mhs_dtdm`、`mhs_hdim` 目标。两者 CMakeLists 与 README 中残留的构建命令属于历史记录。
 
 `nonlinear_interface_rom/` 从 `playground/` 根目录原样迁入，其 README 记录的结论与撤回保留了完整推导与证据等级，作为历史判断参考。该目录从未接入构建系统，迁移不涉及 CMake 或依赖变更；内部运行命令与 `../../python` 相对路径按迁移后的位置已失效，属于历史记录，不修补。
 
