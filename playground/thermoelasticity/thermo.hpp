@@ -33,7 +33,7 @@ namespace thermo {
         int region;
     };
 
-    inline constexpr double default_tolerance = 1e-3;
+    inline constexpr double default_tolerance = 1e-7;
 
     struct LevelStats {
         std::size_t dofs, lower_nnz, prolongation_nnz;
