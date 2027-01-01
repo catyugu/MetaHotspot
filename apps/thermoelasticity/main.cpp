@@ -1,5 +1,6 @@
 #include "compiler/fom_compiler.hpp"
 #include "compiler/project_compiler.hpp"
+#include "output/vtu.hpp"
 #include "postprocess.hpp"
 #include "pta/io.hpp"
 #include "solver/solver.hpp"
@@ -23,24 +24,30 @@ int main(int argc, char** argv)
             mhs::app::pta::apply_material_map(compiled, *input.material_maps);
         auto fom = std::make_shared<const mhs::model::Fom>(std::move(compiled));
         auto project = mhs::compiler::compile_project({{{{}, fom, {}, {}}}, {}});
-        auto heat = mhs::solver::solve(project, input.study);
+        mhs::solver::SolveOptions options;
+        options.store_snapshot_states = mechanics.has_value();
+        auto heat = mhs::solver::solve(project, input.study, {}, options);
         if (!heat.converged)
             throw std::runtime_error("Thermal solve did not converge");
+        std::filesystem::path directory(argv[3]);
+        std::filesystem::create_directories(directory);
+        if (!mechanics) {
+            mhs::app::output::write_vtu((directory / "temperature.vtu").string(), fom->mesh, heat.state);
+            return 0;
+        }
         const auto cells = fom->mesh.cell_count();
         const auto count = heat.snapshot_times.size();
         if (!count || heat.snapshot_states.size() != count * cells)
             throw std::runtime_error("Incomplete thermal snapshots");
-        std::filesystem::path directory(argv[3]);
-        std::filesystem::create_directories(directory);
         thermo::solve(
-            mechanics, fom->mesh, count,
+            *mechanics, fom->mesh, count,
             [&](std::size_t i) {
                 auto state = std::span<const double>(heat.snapshot_states).subspan(i * cells, cells);
                 return mhs::app::postprocess::interpolate_cell_to_node(*fom, state, heat.snapshot_times[i]);
             },
             [&](std::size_t i, const thermo::Result& result) {
                 auto path = directory / ("stress_" + std::to_string(i) + ".vtu");
-                thermo::write_vtu(path.string(), mechanics, result, heat.snapshot_times[i]);
+                thermo::write_vtu(path.string(), *mechanics, result, heat.snapshot_times[i]);
             });
     }
     catch (const std::exception& e) {

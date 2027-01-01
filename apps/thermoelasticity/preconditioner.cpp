@@ -358,10 +358,16 @@ namespace thermo::detail {
         const FreeMask& active;
         mutable Field residual, correction;
         Data(const std::vector<Vec>& p, const std::vector<int>& order, const std::vector<Element>& elements,
-            const FreeMask& free, const Mul& A, const Blocks& blocks, const Q1Blocks& quadrature, int coarsest_dofs)
-            : stiffness(A), active(free), residual(p.size()), correction(p.size())
+            const FreeMask& free, const Q1Blocks& quadrature, const std::optional<QuadraticLevel>& top,
+            int coarsest_dofs)
+            : active(free)
         {
-            build_smoother(order, blocks);
+            if (top) {
+                stiffness = top->apply;
+                residual.resize(p.size());
+                correction.resize(p.size());
+                build_smoother(order, top->blocks);
+            }
             build_coarse_space(p, order, elements, quadrature, coarsest_dofs);
         }
 
@@ -428,43 +434,51 @@ namespace thermo::detail {
         {
             using namespace std;
             const int n = p.size();
-            // Q1 shape functions at the 27 reference nodes have equal nonzero weights.
+            const auto& local_corners = stiffness ? corners : linear_corners;
             vector<int> vertex_at_fine(n, -1);
             for (const auto& e : elements)
-                for (int a : corners)
+                for (int a : local_corners)
                     vertex_at_fine[e.nodes[a]] = 0;
             for (int i : order)
                 if (vertex_at_fine[i] == 0) {
                     vertex_at_fine[i] = int(vertices.size());
                     vertices.push_back({0, 0, i, {}});
                 }
-            stencils.resize(n);
-            for (const auto& e : elements)
-                for (int a = 0; a < 27; ++a) {
-                    int i = e.nodes[a];
-                    auto& s = stencils[i];
-                    if (s.count)
-                        continue;
-                    for (int b : corners) {
-                        if (abs(a % 3 - b % 3) > 1 || abs(a / 3 % 3 - b / 3 % 3) > 1 || abs(a / 9 - b / 9) > 1)
+            if (stiffness) {
+                stencils.resize(n);
+                for (const auto& e : elements)
+                    for (int a = 0; a < 27; ++a) {
+                        int i = e.nodes[a];
+                        auto& s = stencils[i];
+                        if (s.count)
                             continue;
-                        int v = vertex_at_fine[e.nodes[b]];
-                        s.vertices[s.count++] = v;
-                        ++vertices[v].end;
-                        for (int c = 0; c < 3; ++c)
-                            if (!active[i][c])
-                                vertices[v].dof[c] = -1;
+                        for (int b : corners) {
+                            if (abs(a % 3 - b % 3) > 1 || abs(a / 3 % 3 - b / 3 % 3) > 1 || abs(a / 9 - b / 9) > 1)
+                                continue;
+                            int v = vertex_at_fine[e.nodes[b]];
+                            s.vertices[s.count++] = v;
+                            ++vertices[v].end;
+                            for (int c = 0; c < 3; ++c)
+                                if (!active[i][c])
+                                    vertices[v].dof[c] = -1;
+                        }
                     }
+                int total = 0;
+                for (auto& v : vertices) {
+                    total += v.end;
+                    v.begin = v.end = total;
                 }
-            int total = 0;
-            for (auto& v : vertices) {
-                total += v.end;
-                v.begin = v.end = total;
+                incident.resize(total);
+                for (int i = n - 1; i >= 0; --i)
+                    for (int k = 0; k < stencils[i].count; ++k)
+                        incident[--vertices[stencils[i].vertices[k]].begin] = i;
             }
-            incident.resize(total);
-            for (int i = n - 1; i >= 0; --i)
-                for (int k = 0; k < stencils[i].count; ++k)
-                    incident[--vertices[stencils[i].vertices[k]].begin] = i;
+            else {
+                for (auto& v : vertices)
+                    for (int d = 0; d < 3; ++d)
+                        if (!active[v.fine][d])
+                            v.dof[d] = -1;
+            }
             vector<Group> ag;
             for (auto& g : vertices) {
                 int start = nc;
@@ -478,20 +492,29 @@ namespace thermo::detail {
             }
             if (nc == 0)
                 return;
+            // Both orders assemble the same constrained vertex graph.
+            // At most eight hexahedra meet at a Cartesian vertex.
+            struct Star {
+                array<int, 8> cells;
+                int count = 0;
+            };
+            vector<Star> stars(vertices.size());
+            for (int k = 0; k < int(elements.size()); ++k)
+                for (int a : local_corners) {
+                    auto& star = stars[vertex_at_fine[elements[k].nodes[a]]];
+                    star.cells[star.count++] = k;
+                }
             size_t nnz = 0;
             auto columns = [&](auto fn) {
                 vector<int> ids;
                 for (const auto& v : vertices) {
                     ids.clear();
-                    // The cell center references exactly its eight corners.
-                    for (int j = v.begin; j < v.end; ++j) {
-                        const auto& s = stencils[incident[j]];
-                        if (s.count == 8)
-                            for (int w : s.vertices)
-                                for (int d : vertices[w].dof)
-                                    if (d >= 0)
-                                        ids.push_back(d);
-                    }
+                    const auto& star = stars[vertex_at_fine[v.fine]];
+                    for (int k : std::span(star.cells).first(star.count))
+                        for (int a : local_corners)
+                            for (int d : vertices[vertex_at_fine[elements[k].nodes[a]]].dof)
+                                if (d >= 0)
+                                    ids.push_back(d);
                     sort(ids.begin(), ids.end());
                     ids.erase(unique(ids.begin(), ids.end()), ids.end());
                     for (int c : v.dof)
@@ -534,6 +557,7 @@ namespace thermo::detail {
             H.prune([](int, int, double v) { return v != 0.; });
             H.makeCompressed();
             H.data().squeeze();
+            vector<Star>().swap(stars);
             build_hierarchy(std::move(H), std::move(ag), coarsest_dofs);
         }
 
@@ -579,6 +603,19 @@ namespace thermo::detail {
         }
         void apply(const Field& r, Field& z) const
         {
+            if (!stiffness) {
+                // Q1 unknowns already live on the AMG vertices. Pack free components only.
+                EV rhs(nc);
+                for (const auto& v : vertices)
+                    for (int d = 0; d < 3; ++d)
+                        if (v.dof[d] >= 0)
+                            rhs[v.dof[d]] = r[v.fine][d];
+                const EV x = cycle(0, rhs);
+                for (const auto& v : vertices)
+                    for (int d = 0; d < 3; ++d)
+                        z[v.fine][d] = v.dof[d] < 0 ? 0. : x[v.dof[d]];
+                return;
+            }
             smooth(r, z);
             if (!nc)
                 return;
@@ -595,10 +632,9 @@ namespace thermo::detail {
         }
     };
     Preconditioner::Preconditioner(const std::vector<Vec>& points, const std::vector<int>& order,
-        const std::vector<Element>& elements, const FreeMask& free,
-        const std::function<void(const Field&, Field&)>& apply, const Blocks& blocks, const Q1Blocks& quadrature,
-        int coarsest_dofs)
-        : data(std::make_unique<Data>(points, order, elements, free, apply, blocks, quadrature, coarsest_dofs))
+        const std::vector<Element>& elements, const FreeMask& free, const Q1Blocks& quadrature,
+        const std::optional<QuadraticLevel>& top, int coarsest_dofs)
+        : data(std::make_unique<Data>(points, order, elements, free, quadrature, top, coarsest_dofs))
     {
     }
     Preconditioner::~Preconditioner() = default;

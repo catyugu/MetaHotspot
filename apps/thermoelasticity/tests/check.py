@@ -35,30 +35,40 @@ def values(root, name, size):
     return data
 
 
-with tempfile.TemporaryDirectory() as tmp:
+def run(order, tmp):
+    size = 2 * (order + 1) ** 3
     out = Path(tmp)
     project = out / "project.xml"
     xml = (fixtures / "project.xml.in").read_text()
     project.write_text(xml.replace("@study@", study).replace("@boundary@", boundary).replace("@power@", power))
-    subprocess.run([exe, project, fixtures / mechanics, out], check=True)
+    settings = out / "mechanics.xml"
+    settings.write_text((fixtures / mechanics).read_text().replace('order="2"', f'order="{order}"'))
+    subprocess.run([exe, project, settings, out], check=True)
     if len(list(out.glob("*.vtu"))) != len(frames):
         raise AssertionError("Unexpected number of snapshots")
     for i, (time, delta) in enumerate(frames):
         root = ET.parse(out / f"stress_{i}.vtu")
         check(values(root, "TimeValue", 1)[0], time, 1e-12)
-        points = values(root, "Points", 162)
-        displacement = values(root, "Displacement", 162)
+        if values(root, "types", 2) != [12 if order == 1 else 29] * 2:
+            raise AssertionError("Unexpected VTK element type")
+        points = values(root, "Points", 3 * size)
+        displacement = values(root, "Displacement", 3 * size)
         # Axial restraint gives sigma_x = -E alpha delta, with Poisson expansion only in the isotropic case.
         for j, u in enumerate(displacement):
             expected = shift if j % 3 == 0 else (ay if j % 3 == 1 else az) * delta * points[j]
             check(u, expected, 1e-12)
-        for vm in values(root, "VonMises", 54):
+        for vm in values(root, "VonMises", size):
             check(vm, 1e6 * delta, 1)
 
     if study == "Steady":
         # Removing the z support leaves a free translation.
         invalid = out / "unsupported.xml"
-        invalid.write_text("\n".join(line for line in (fixtures / mechanics).read_text().splitlines() if "uz=" not in line))
+        invalid.write_text("\n".join(line for line in (fixtures / mechanics).read_text().splitlines() if "uz_um=" not in line))
         failure = subprocess.run([exe, project, invalid, out], capture_output=True)
         if failure.returncode == 0 or b"rigid motion" not in failure.stderr:
             raise AssertionError(failure.stderr)
+
+
+for degree in (1, 2):
+    with tempfile.TemporaryDirectory() as directory:
+        run(degree, directory)
