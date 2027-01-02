@@ -28,28 +28,33 @@ namespace thermo {
         std::vector<Vec> vertices; // Optional physical Q1 vertices in the same order as temperature.
     };
 
-    struct Element {
-        std::array<int, 27> nodes; // x fastest
+    template <int P> inline constexpr int node_count = (P + 1) * (P + 1) * (P + 1);
+    template <int P> struct Element {
+        std::array<int, node_count<P>> nodes; // x fastest
         int region;
     };
 
     inline constexpr double default_tolerance = 1e-7;
 
     struct LevelStats {
-        std::size_t dofs, lower_nnz, prolongation_nnz;
+        std::size_t dofs, operator_nnz, prolongation_nnz;
     };
 
-    struct Result {
-        std::vector<LevelStats> hierarchy; // Q1 through the direct solve
-        std::vector<Element> elements;
-        std::vector<Vec> points, displacement;
-        std::vector<double> temperature;
+    struct SolveStats {
+        std::vector<LevelStats> hierarchy;
         std::size_t free_dofs = 0;
         int iterations = 0;
         double residual = 0, setup_seconds = 0, solve_seconds = 0;
     };
+    template <int P> struct Result : SolveStats {
+        std::vector<Element<P>> elements;
+        std::vector<Vec> points, displacement;
+        std::vector<double> temperature;
+    };
 
-    Result solve(const Model& model, double tolerance = default_tolerance, int limit = 10000, int coarsest_dofs = 5000);
-    std::array<Voigt, 27> stress(const Model& model, const Result& result, const Element& e);
-    void write_vtu(const std::string& path, const Model& model, const Result& result);
+    template <int P> Result<P> solve(
+        const Model& model, double tolerance = default_tolerance, int limit = 10000, int coarsest_dofs = 5000);
+    template <int P>
+    std::array<Voigt, node_count<P>> stress(const Model& model, const Result<P>& result, const Element<P>& e);
+    template <int P> void write_vtu(const std::string& path, const Model& model, const Result<P>& result);
 } // namespace thermo

@@ -1,0 +1,13 @@
+<Mechanics enabled="true" thermalSolver="FVM" order="2" reference_C="26.85">
+    <Material name="solid" alpha="1e-5 2e-5 3e-5 0 0 0"
+        stiffness="1e11 0 0 0 0 0
+                   0 2e11 0 0 0 0
+                   0 0 3e11 0 0 0
+                   0 0 0 4e10 0 0
+                   0 0 0 0 5e10 0
+                   0 0 0 0 0 6e10"/>
+    <Fix min="0 0 0" max="0 1 1" fixX="true" ux_um="0.01"/>
+    <Fix min="2 0 0" max="2 1 1" fixX="true" ux_um="0.01"/>
+    <Fix min="0 0 0" max="2 0 1" fixY="true" uy_um="0"/>
+    <Fix min="0 0 0" max="2 1 0" fixX="false" ux_um="-5" fixZ="true" uz_um="0"/>
+</Mechanics>

@@ -1,0 +1,7 @@
+<Mechanics enabled="true" thermalSolver="FVM" order="2" reference_C="26.85">
+    <Material name="solid" E_GPa="100" nu="0.25" alpha_ppm="10"/>
+    <Fix min="0 0 0" max="0 1 1" fixX="true" ux_um="0"/>
+    <Fix min="2 0 0" max="2 1 1" fixX="true" ux_um="0"/>
+    <Fix min="0 0 0" max="2 0 1" fixY="true" uy_um="0"/>
+    <Fix min="0 0 0" max="2 1 0" fixX="false" ux_um="-5" fixZ="true" uz_um="0"/>
+</Mechanics>
