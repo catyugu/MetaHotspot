@@ -93,6 +93,7 @@ namespace thermo {
         }
 
         struct Kernel {
+            static constexpr int voigt_index[3][3] = {{0, 5, 4}, {5, 1, 3}, {4, 3, 2}};
             static Voigt multiply(const Matrix& c, const Voigt& v)
             {
                 Voigt s {};
@@ -128,17 +129,96 @@ namespace thermo {
                         f[a][i] += rows[i][0] * g[a][0] + rows[i][1] * g[a][1] + rows[i][2] * g[a][2];
             }
 
+            // Symmetry is checked before packing. Keep all normal/shear couplings in double precision.
+            struct Tensor {
+                array<double, 21> lower;
+                void store(const Matrix& c)
+                {
+                    int k = 0;
+                    for (int i = 0; i < 6; ++i)
+                        for (int j = 0; j <= i; ++j)
+                            lower[k++] = c[i][j];
+                }
+                Eigen::Matrix<double, 6, 6> dense() const
+                {
+                    Eigen::Matrix<double, 6, 6> c;
+                    int k = 0;
+                    for (int i = 0; i < 6; ++i)
+                        for (int j = 0; j <= i; ++j)
+                            c(i, j) = c(j, i) = lower[k++];
+                    return c;
+                }
+                Voigt apply(const Voigt& x) const
+                {
+                    Voigt y {};
+                    int k = 0;
+                    for (int i = 0; i < 6; ++i) {
+                        for (int j = 0; j < i; ++j) {
+                            y[i] += lower[k] * x[j];
+                            y[j] += lower[k++] * x[i];
+                        }
+                        y[i] += lower[k++] * x[i];
+                    }
+                    return y;
+                }
+            };
+
             struct Cell {
                 Vec inv;
-                array<Matrix, N> weighted;
+                array<Tensor, N> weighted;
                 unique_ptr<array<Jacobian, N>> maps;
             };
 
             vector<Cell> data;
             detail::FreeMask active;
             array<Local, N> gradients;
+            // Apply a 1D operator to all component lines of the tensor grid.
+            template <int stride> static void lines(const Local& x, Local& y, const Eigen::Matrix3d& m)
+            {
+                for (int base = 0; base < 27; base += 3 * stride)
+                    for (int i = base; i < base + stride; ++i)
+                        for (int j = 0; j < 3; ++j)
+                            for (int d = 0; d < 3; ++d)
+                                y[i + j * stride][d]
+                                    = m(j, 0) * x[i][d] + m(j, 1) * x[i + stride][d] + m(j, 2) * x[i + 2 * stride][d];
+            }
+            static void apply_cartesian_q2(const Cell& cell, const Local& u, Local& f)
+            {
+                // Interpolate once, then differentiate the quadratic through the three Gauss values.
+                const double h = sqrt(.15);
+                Eigen::Matrix3d b, d;
+                b << 2 * h * h + h, 1 - 4 * h * h, 2 * h * h - h, 0, 1, 0, 2 * h * h - h, 1 - 4 * h * h, 2 * h * h + h;
+                d << -3, 4, -1, -1, 0, 1, 1, -4, 3;
+                d /= 2 * h;
+                Local a, v, x, y, z;
+                lines<1>(u, a, b);
+                lines<3>(a, v, b);
+                lines<9>(v, a, b);
+                lines<1>(a, x, cell.inv[0] * d);
+                lines<3>(a, y, cell.inv[1] * d);
+                lines<9>(a, z, cell.inv[2] * d);
+                for (int q = 0; q < N; ++q) {
+                    auto [xx, yy, zz, yz, xz, xy] = cell.weighted[q].apply(
+                        {x[q][0], y[q][1], z[q][2], z[q][1] + y[q][2], z[q][0] + x[q][2], y[q][0] + x[q][1]});
+                    x[q] = {xx, xy, xz};
+                    y[q] = {xy, yy, yz};
+                    z[q] = {xz, yz, zz};
+                }
+                lines<1>(x, a, cell.inv[0] * d.transpose());
+                lines<3>(y, v, cell.inv[1] * d.transpose());
+                lines<9>(z, f, cell.inv[2] * d.transpose());
+                for (int q = 0; q < N; ++q)
+                    for (int j = 0; j < 3; ++j)
+                        a[q][j] += v[q][j] + f[q][j];
+                lines<9>(a, v, b.transpose());
+                lines<3>(v, a, b.transpose());
+                lines<1>(a, f, b.transpose());
+            }
             void apply_cell(const Cell& cell, const Local& local, Local& f) const
             {
+                if constexpr (P == 2)
+                    if (!cell.maps)
+                        return apply_cartesian_q2(cell, local, f);
                 Local mapped;
                 for (int q = 0; q < N; ++q) {
                     if (cell.maps) {
@@ -146,7 +226,7 @@ namespace thermo {
                         transform_gradients(mapped, (*cell.maps)[q]);
                     }
                     const auto& g = cell.maps ? mapped : gradients[q];
-                    auto s = multiply(cell.weighted[q], strain(local, g, cell.inv));
+                    auto s = cell.weighted[q].apply(strain(local, g, cell.inv));
                     scatter_stress(f, g, s, cell.inv);
                 }
             }
@@ -154,7 +234,6 @@ namespace thermo {
             // The local 24x24 work array is only a per-thread quadrature accumulator, never stored across cells.
             void q1_blocks(const Result& result, const array<vector<int>, 8>& colors, const detail::Q1Emit& emit) const
             {
-                constexpr int v[3][3] = {{0, 5, 4}, {5, 1, 3}, {4, 3, 2}};
                 array<array<Vec, 8>, N> ref;
                 const auto rule = Hex<P>::basis(true);
                 for (int q = 0; q < N; ++q) {
@@ -190,9 +269,8 @@ namespace thermo {
                                 for (int a = 0; a < 8; ++a)
                                     for (int i = 0; i < 3; ++i)
                                         for (int j = 0; j < 3; ++j)
-                                            b(v[i][j], 3 * a + i) = grad[a][j] * cell.inv[j];
-                                Eigen::Map<const Eigen::Matrix<double, 6, 6, Eigen::RowMajor>> c(
-                                    cell.weighted[q][0].data());
+                                            b(voigt_index[i][j], 3 * a + i) = grad[a][j] * cell.inv[j];
+                                auto c = cell.weighted[q].dense();
                                 Eigen::Matrix<double, 6, 24> cb = c * b;
                                 local.noalias() += b.transpose() * cb;
                             }
@@ -225,23 +303,31 @@ namespace thermo {
                                 transform_gradients(mapped[q], (*cell.maps)[q]);
                         }
                         const auto& physical = cell.maps ? mapped : gradients;
-                        for (int a = 0; a < N; ++a) {
-                            std::array<Vec, 3> block {};
-                            for (int component = 0; component < 3; ++component) {
-                                for (int q = 0; q < N; ++q) {
-                                    const auto& g = physical[q];
-                                    double x = g[a][0] * cell.inv[0], y = g[a][1] * cell.inv[1],
-                                           z = g[a][2] * cell.inv[2];
-                                    Voigt v = component == 0 ? Voigt {x, 0, 0, 0, z, y}
-                                        : component == 1     ? Voigt {0, y, 0, z, 0, x}
-                                                             : Voigt {0, 0, z, y, x, 0};
-                                    auto [xx, yy, zz, yz, xz, xy] = multiply(cell.weighted[q], v);
-                                    block[0][component] += xx * x + xy * y + xz * z;
-                                    block[1][component] += xy * x + yy * y + yz * z;
-                                    block[2][component] += xz * x + yz * y + zz * z;
+                        // For each pair of displacement components, B_a^T C B_a
+                        // is a quadratic form in the three derivatives of shape function a.
+                        array<array<Vec, 3>, N> blocks {};
+                        for (int q = 0; q < N; ++q) {
+                            const auto c = cell.weighted[q].dense();
+                            for (int i = 0; i < 3; ++i)
+                                for (int j = 0; j <= i; ++j) {
+                                    auto coeff = [&](int r, int s) {
+                                        return c(voigt_index[i][r], voigt_index[j][s]) * cell.inv[r] * cell.inv[s];
+                                    };
+                                    const double xx = coeff(0, 0), yy = coeff(1, 1), zz = coeff(2, 2),
+                                                 xy = coeff(0, 1) + coeff(1, 0), xz = coeff(0, 2) + coeff(2, 0),
+                                                 yz = coeff(1, 2) + coeff(2, 1);
+                                    for (int a = 0; a < N; ++a) {
+                                        const auto [x, y, z] = physical[q][a];
+                                        blocks[a][i][j]
+                                            += x * (xx * x + xy * y + xz * z) + y * (yy * y + yz * z) + zz * z * z;
+                                    }
                                 }
-                            }
-                            emit(nodes[a], block);
+                        }
+                        for (int a = 0; a < N; ++a) {
+                            for (int i = 0; i < 3; ++i)
+                                for (int j = 0; j < i; ++j)
+                                    blocks[a][j][i] = blocks[a][i][j];
+                            emit(nodes[a], blocks[a]);
                         }
                     }
                 }
@@ -402,8 +488,7 @@ namespace thermo {
                 Local load {};
                 for (int q = 0; q < N; ++q) {
                     double temp = interpolate(t, rule[q].position);
-                    auto& c = data[k].weighted[q];
-                    c = law.stiffness(temp);
+                    auto c = law.stiffness(temp);
                     validate_stiffness(c);
                     double det = h[0] * h[1] * h[2];
                     auto g = rule[q].gradient;
@@ -415,6 +500,7 @@ namespace thermo {
                     for (auto& row : c)
                         for (double& v : row)
                             v *= cell.maps ? rule[q].weight * det : rule[q].weight * h[0] * h[1] * h[2];
+                    cell.weighted[q].store(c);
                     scatter_stress(load, g, multiply(c, law.thermal_strain(temp)), cell.inv);
                 }
                 for (int a = 0; a < N; ++a)
@@ -422,7 +508,15 @@ namespace thermo {
                         rhs[e.nodes[a]][j] += load[a][j];
             }
 
-            void apply(const Field& u, Field& out) const { Kernel::apply(result, colors, u, out); }
+            const detail::Aggregation* assembled = nullptr;
+
+            void apply(const Field& u, Field& out) const
+            {
+                if (assembled)
+                    assembled->multiply(u, out);
+                else
+                    Kernel::apply(result, colors, u, out);
+            }
         };
         static Result solve(const Model& model, double tolerance, int limit, int coarsest_dofs)
         {
@@ -433,7 +527,22 @@ namespace thermo {
             sys.setup(model);
             auto& result = sys.result;
             auto& u = result.displacement;
-            detail::Q1Blocks integrate = [&](const detail::Q1Emit& f) { sys.q1_blocks(result, sys.colors, f); };
+            // The assembled Q1 matrix contains only free rows and columns.
+            // Move K_fc u_c to the RHS while the full quadrature operator is available.
+            if constexpr (P == 1) {
+                if (any_of(u.begin(), u.end(), [](Vec v) { return v != Vec {}; })) {
+                    Field lift(u.size());
+                    sys.apply(u, lift);
+                    for (size_t i = 0; i < u.size(); ++i)
+                        for (int j = 0; j < 3; ++j)
+                            sys.rhs[i][j] -= lift[i][j];
+                }
+            }
+            detail::Q1Blocks integrate = [&](const detail::Q1Emit& f) {
+                sys.q1_blocks(result, sys.colors, f);
+                if constexpr (P == 1)
+                    decltype(sys.data)().swap(sys.data);
+            };
             auto preconditioner = [&] {
                 if constexpr (P == 1)
                     return detail::Aggregation(result.points, sys.active, integrate, coarsest_dofs);
@@ -445,6 +554,8 @@ namespace thermo {
                         coarsest_dofs);
             }();
 
+            if constexpr (P == 1)
+                sys.assembled = &preconditioner;
             auto ready = Clock::now();
             result.setup_seconds = chrono::duration<double>(ready - start).count();
             detail::pcg(sys, preconditioner, u, result, tolerance, limit);

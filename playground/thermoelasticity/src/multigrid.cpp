@@ -70,6 +70,7 @@ namespace thermo::detail {
             , smoother(free, blocks, stiffness, residual, correction)
         {
             using namespace std;
+            Field().swap(correction);
             const int n = p.size();
             if (coarsest_dofs < 1)
                 throw invalid_argument("coarsest_dofs must be positive");
@@ -161,8 +162,14 @@ namespace thermo::detail {
         }
         void apply(const Field& r, Field& z) const
         {
-            smoother.apply(r, z);
-            relax(r, z);
+            // Reciprocal roots of W2(1-2t)/5, relative to Jacobi's 4/(3 theta).
+            const double small = 1.5 * (1 - 1 / std::sqrt(5.));
+            const double large = 3 - small;
+
+#pragma omp parallel for schedule(static)
+            for (int i = 0; i < int(z.size()); ++i)
+                Eigen::Map<V>(z[i].data()) = small * (smoother.weight(i) * Eigen::Map<const V>(r[i].data()));
+            relax(r, z, large);
             update_residual(r, z);
             Field q(vertices.size());
             auto b = restrict(residual);
@@ -170,16 +177,15 @@ namespace thermo::detail {
 #pragma omp parallel for schedule(static)
             for (int i = 0; i < int(r.size()); ++i)
                 Eigen::Map<V>(z[i].data()) += prolong_node(i, q);
-            relax(r, z);
-            relax(r, z);
+            relax(r, z, large);
+            relax(r, z, small);
         }
-        void relax(const Field& r, Field& z) const
+        void relax(const Field& r, Field& z, double scale) const
         {
             update_residual(r, z);
-            smoother.apply(residual, correction);
 #pragma omp parallel for schedule(static)
             for (int i = 0; i < int(r.size()); ++i)
-                Eigen::Map<V>(z[i].data()) += Eigen::Map<const V>(correction[i].data());
+                Eigen::Map<V>(z[i].data()) += scale * (smoother.weight(i) * Eigen::Map<const V>(residual[i].data()));
         }
     };
     Preconditioner::Preconditioner(const std::vector<Vec>& points, const std::vector<int>& order,
