@@ -233,8 +233,7 @@ namespace thermo {
                     }
                 }
             }
-            // Each axial edge has exactly one endpoint at the midpoint along its axis.
-            // Accumulate it once per cell. Same-color cells share no nodes.
+            // Same-color cells share no nodes. Accumulate only the diagonal blocks.
             void fine_blocks(const Result& result, const array<vector<int>, 8>& colors, const detail::Emit& emit) const
             {
                 for (const auto& group : colors) {
@@ -251,15 +250,8 @@ namespace thermo {
                         }
                         const auto& physical = cell.maps ? mapped : gradients;
                         for (int a = 0; a < 27; ++a) {
-                            std::array<Vec, 3> block[4] {};
-                            int pick[4] = {a}, count = 1;
-                            for (int d : {1, 3, 9}) {
-                                int digit = a / d % 3;
-                                if (digit != 1)
-                                    pick[count++] = a + (1 - digit) * d;
-                            }
+                            std::array<Vec, 3> block {};
                             for (int component = 0; component < 3; ++component) {
-                                Vec accum[4] {};
                                 for (int q = 0; q < 27; ++q) {
                                     const auto& g = physical[q];
                                     double x = g[a][0] * cell.inv[0], y = g[a][1] * cell.inv[1],
@@ -268,27 +260,12 @@ namespace thermo {
                                         : component == 1     ? Voigt {0, y, 0, z, 0, x}
                                                              : Voigt {0, 0, z, y, x, 0};
                                     auto [xx, yy, zz, yz, xz, xy] = multiply(cell.weighted[q], v);
-                                    for (int j = 0; j < count; j++) {
-                                        auto& b = g[pick[j]];
-                                        double X = b[0] * cell.inv[0], Y = b[1] * cell.inv[1], Z = b[2] * cell.inv[2];
-                                        accum[j][0] += xx * X + xy * Y + xz * Z;
-                                        accum[j][1] += xy * X + yy * Y + yz * Z;
-                                        accum[j][2] += xz * X + yz * Y + zz * Z;
-                                    }
+                                    block[0][component] += xx * x + xy * y + xz * z;
+                                    block[1][component] += xy * x + yy * y + yz * z;
+                                    block[2][component] += xz * x + yz * y + zz * z;
                                 }
-                                for (int j = 0; j < count; ++j)
-                                    for (int v = 0; v < 3; ++v)
-                                        block[j][v][component] = accum[j][v];
                             }
-                            for (int j = 0; j < count; ++j) {
-                                int delta = abs(pick[j] - a);
-                                emit(nodes[pick[j]], nodes[a],
-                                    j == 0           ? -1
-                                        : delta == 1 ? 0
-                                        : delta == 3 ? 1
-                                                     : 2,
-                                    block[j]);
-                            }
+                            emit(nodes[a], block);
                         }
                     }
                 }

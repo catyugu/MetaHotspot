@@ -218,8 +218,49 @@ namespace thermo {
                         }
                     }
                 }
-                // Each axial edge has exactly one endpoint at the midpoint along its axis.
-                // Accumulate it once per cell. Same-color cells share no nodes.
+                // Exact row of the element stiffness. The eight block columns are temporary.
+                // The Cartesian map is affine and C is constant within an app cell: derivative
+                // products separate into one-dimensional Q1 moments (mass, mixed or gradient).
+                void q1_row(int k, int a, detail::ElementRow& out) const
+                {
+                    constexpr int voigt[3][3] = {{0, 5, 4}, {5, 1, 3}, {4, 3, 2}};
+                    using Moments = array<array<array<double, 9>, 8>, 8>;
+                    static constexpr Moments moments = [] {
+                        Moments m {};
+                        for (int i = 0; i < 8; ++i)
+                            for (int j = 0; j < 8; ++j)
+                                for (int p = 0; p < 3; ++p)
+                                    for (int q = 0; q < 3; ++q) {
+                                        double v = 1.;
+                                        for (int d = 0; d < 3; ++d) {
+                                            int x = (i >> d) & 1, y = (j >> d) & 1;
+                                            if (d == p && d == q)
+                                                v *= (2 * x - 1) * (2 * y - 1);
+                                            else if (d == p)
+                                                v *= (2 * x - 1) * .5;
+                                            else if (d == q)
+                                                v *= (2 * y - 1) * .5;
+                                            else
+                                                v *= (1. + (x == y)) / 6.;
+                                        }
+                                        m[i][j][3 * p + q] = v;
+                                    }
+                        return m;
+                    }();
+                    const auto& cell = data[k];
+                    out = {};
+                    for (int p = 0; p < 3; ++p)
+                        for (int q = 0; q < 3; ++q) {
+                            const double scale = cell.inv[p] * cell.inv[q];
+                            for (int b = 0; b < 8; ++b) {
+                                const double m = scale * moments[a][b][3 * p + q];
+                                for (int i = 0; i < 3; ++i)
+                                    for (int j = 0; j < 3; ++j)
+                                        out[b][i][j] += m * cell.volume_scaled_stiffness[voigt[p][i]][voigt[q][j]];
+                            }
+                        }
+                }
+                // Same-color cells share no nodes. Accumulate only the diagonal blocks.
                 void fine_blocks(
                     const Result& result, const array<vector<int>, 8>& colors, const detail::Emit& emit) const
                 {
@@ -230,15 +271,8 @@ namespace thermo {
                             const auto& cell = data[k];
                             const auto& connectivity = result.elements[k].nodes;
                             for (int a = 0; a < nodes; ++a) {
-                                std::array<Vec, 3> block[4] {};
-                                int pick[4] = {a}, count = 1;
-                                for (int d : {1, 3, 9}) {
-                                    int digit = a / d % 3;
-                                    if (digit != 1)
-                                        pick[count++] = a + (1 - digit) * d;
-                                }
+                                std::array<Vec, 3> block {};
                                 for (int component = 0; component < 3; ++component) {
-                                    Vec accum[4] {};
                                     for (int q = 0; q < nodes; ++q) {
                                         const auto& g = rule[q].gradient;
                                         double x = g[a][0] * cell.inv[0], y = g[a][1] * cell.inv[1],
@@ -247,28 +281,12 @@ namespace thermo {
                                             : component == 1     ? Voigt {0, y, 0, z, 0, x}
                                                                  : Voigt {0, 0, z, y, x, 0};
                                         auto [xx, yy, zz, yz, xz, xy] = integrate(cell, q, v);
-                                        for (int j = 0; j < count; j++) {
-                                            auto& b = g[pick[j]];
-                                            double X = b[0] * cell.inv[0], Y = b[1] * cell.inv[1],
-                                                   Z = b[2] * cell.inv[2];
-                                            accum[j][0] += xx * X + xy * Y + xz * Z;
-                                            accum[j][1] += xy * X + yy * Y + yz * Z;
-                                            accum[j][2] += xz * X + yz * Y + zz * Z;
-                                        }
+                                        block[0][component] += xx * x + xy * y + xz * z;
+                                        block[1][component] += xy * x + yy * y + yz * z;
+                                        block[2][component] += xz * x + yz * y + zz * z;
                                     }
-                                    for (int j = 0; j < count; ++j)
-                                        for (int v = 0; v < 3; ++v)
-                                            block[j][v][component] = accum[j][v];
                                 }
-                                for (int j = 0; j < count; ++j) {
-                                    int delta = abs(pick[j] - a);
-                                    emit(connectivity[pick[j]], connectivity[a],
-                                        j == 0           ? -1
-                                            : delta == 1 ? 0
-                                            : delta == 3 ? 1
-                                                         : 2,
-                                        block[j]);
-                                }
+                                emit(connectivity[a], block);
                             }
                         }
                     }
@@ -320,6 +338,7 @@ namespace thermo {
                 vector<int> order;
 
                 Field prescribed;
+                Vec translation {};
                 array<vector<int>, 8> colors;
 
                 void setup(const Model& model, const mhs::model::ConformalMesh& mesh)
@@ -378,6 +397,26 @@ namespace thermo {
                     for (const auto& fix : model.constraints)
                         constrain(fix, mesh);
                     check_supports(mesh);
+
+                    // Solve relative to any common prescribed translation. This avoids
+                    // a spurious stress residual when a frame is pure translation.
+                    for (int d = 0; d < 3; ++d) {
+                        optional<double> value;
+                        for (const auto& fix : model.constraints) {
+                            if (!fix.displacement[d])
+                                continue;
+                            if (value && *value != *fix.displacement[d]) {
+                                value.reset();
+                                break;
+                            }
+                            value = fix.displacement[d];
+                        }
+                        if (!value || *value == 0)
+                            continue;
+                        translation[d] = *value;
+                        for (auto& u : prescribed)
+                            u[d] = 0;
+                    }
                 }
 
                 // A free translation or rotation can survive an apparently successful
@@ -560,10 +599,10 @@ namespace thermo {
                 sys.setup(model, mesh);
                 auto& result = sys.result;
                 // The stiffness and constrained hierarchy are invariant across snapshots.
-                optional<detail::QuadraticLevel> top;
-                if constexpr (degree == 2)
-                    top.emplace(detail::QuadraticLevel {[&](const Field& x, Field& y) { sys.apply(x, y); },
-                        [&](const detail::Emit& f) { sys.fine_blocks(result, sys.colors, f); }});
+                detail::FineLevel top {[&](const Field& x, Field& y) { sys.apply(x, y); },
+                    [&](const detail::Emit& f) { sys.fine_blocks(result, sys.colors, f); }, {}};
+                if constexpr (degree == 1)
+                    top.linear_row = [&](int k, int a, detail::ElementRow& row) { sys.q1_row(k, a, row); };
                 detail::Preconditioner preconditioner(
                     result.points, sys.order, result.elements, sys.active,
                     [&](const detail::Q1Emit& f) { sys.q1_blocks(result, sys.colors, f); }, top);
@@ -571,6 +610,10 @@ namespace thermo {
                 for (size_t i = 0; i < count; ++i) {
                     sys.load(model, mesh, temperatures(i));
                     pcg(sys, preconditioner);
+                    if (sys.translation != Vec {})
+                        for (auto& u : result.displacement)
+                            for (int d = 0; d < 3; ++d)
+                                u[d] += sys.translation[d];
                     output(i, result);
                 }
             }
@@ -603,7 +646,5 @@ namespace thermo {
         run(model, mesh, count, temperatures, output);
     }
     array<Voigt, 27> stress(const Model& model, const Result& r, const Element& e)
-    {
-        return model.order == Order::Linear ? Hex<1>::stress(model, r, e) : Hex<2>::stress(model, r, e);
-    }
+    { return model.order == Order::Linear ? Hex<1>::stress(model, r, e) : Hex<2>::stress(model, r, e); }
 } // namespace thermo

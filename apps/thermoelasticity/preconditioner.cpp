@@ -1,4 +1,5 @@
 #include "preconditioner.hpp"
+#include "block_jacobi.hpp"
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
 #include <algorithm>
@@ -14,17 +15,12 @@ namespace thermo::detail {
     struct Preconditioner::Data {
         using V = Eigen::Vector3d;
         using M = Eigen::Matrix3d;
-        using F = Eigen::Matrix3f;
         using EV = Eigen::VectorXd;
         using S = Eigen::SparseMatrix<double>;
         using Mul = std::function<void(const Field&, Field&)>;
-        struct Edge {
-            int lo = -1;
-            F L = F::Zero();
-        };
         struct Group {
             V position;
-            int off, k;
+            int off, k, mask;
         };
         struct Vertex {
             int begin = 0, end = 0;
@@ -46,10 +42,7 @@ namespace thermo::detail {
             std::vector<Entry> lower;
             std::vector<int> ptr;
         };
-        std::vector<F> inv;
-        std::vector<std::array<Edge, 3>> factor;
-        std::vector<std::array<int, 3>> child;
-        mutable Field work, tmp;
+        S linearP; // Rectangular transfer only; no fine Q1 stiffness.
         std::vector<Vertex> vertices;
         std::vector<Stencil> stencils;
         std::vector<int> incident;
@@ -174,28 +167,6 @@ namespace thermo::detail {
             }
             return y / s.count;
         }
-        // N = L D^-1 for the strictly lower axial stencil. Apply
-        // b - N x or its transpose counterpart, with distinct input and output.
-        template <bool transpose> void sweep(const Field& b, const Field& x, Field& out) const
-        {
-#pragma omp parallel for schedule(static)
-            for (int i = 0; i < int(b.size()); ++i) {
-                V t = Eigen::Map<const V>(b[i].data());
-                for (int d = 0; d < 3; ++d) {
-                    if constexpr (transpose) {
-                        int j = child[i][d];
-                        if (j >= 0)
-                            t.noalias() -= factor[j][d].L.cast<double>().transpose() * Eigen::Map<const V>(x[j].data());
-                    }
-                    else {
-                        const auto& e = factor[i][d];
-                        if (e.lo >= 0)
-                            t.noalias() -= e.L.cast<double>() * Eigen::Map<const V>(x[e.lo].data());
-                    }
-                }
-                Eigen::Map<V>(out[i].data()) = t;
-            }
-        }
         struct Link {
             int j;
             double w;
@@ -204,8 +175,7 @@ namespace thermo::detail {
         static void coarsen(Level& h, std::vector<Group>& next)
         {
             const int n = h.blocks.size();
-            constexpr double theta = 0.25;
-            // Block Frobenius norm scaled by the two diagonal traces.
+            // Compare couplings per unit length inside each compatible displacement subspace.
             std::vector<std::vector<Link>> graph(n);
             std::vector<int> owner(h.A.rows()), pos(n, -1);
             std::vector<double> diag(n), best(n);
@@ -223,7 +193,7 @@ namespace thermo::detail {
                 for (int d = 0; d < g.k; ++d)
                     for (S::InnerIterator a(h.A, g.off + d); a; ++a) {
                         int j = owner[a.row()];
-                        if (j == i)
+                        if (j == i || h.blocks[j].mask != g.mask)
                             continue;
                         if (pos[j] < 0) {
                             pos[j] = int(row.size());
@@ -234,31 +204,40 @@ namespace thermo::detail {
                 for (auto k = start; k < row.size(); ++k) {
                     auto& [j, w] = row[k];
                     pos[j] = -1;
-                    w = std::sqrt(w / (diag[i] * diag[j]));
+                    const double distance = (h.blocks[i].position - h.blocks[j].position).norm();
+                    w = std::sqrt(w / (diag[i] * diag[j])) / distance;
                     graph[j].push_back({i, w});
                     best[i] = std::max(best[i], w);
                     best[j] = std::max(best[j], w);
                 }
             }
+            h.P = interpolation(h.blocks, graph, best, next);
+            if (!h.P.cols())
+                throw std::runtime_error("AMG cannot reduce this graph with rigid interpolation");
+        }
+        static S interpolation(const std::vector<Group>& groups, std::vector<std::vector<Link>>& graph,
+            const std::vector<double>& best, std::vector<Group>& next)
+        {
+            const int n = groups.size(), rows = groups.back().off + groups.back().k;
+            constexpr double theta = 0.25;
             std::vector<int> id(n, -1);
             struct Bond {
                 int i, j;
                 M p;
             };
             std::vector<Bond> bonds;
-            // Greedy maximal independent set on the symmetric strong graph.
-            // Partly constrained blocks retain their own independent components.
+            // Greedy coarse selection relative to each row's strongest compatible neighbor.
+            // Only interpolate between matching sets of free displacement components.
             for (int i = 0; i < n; ++i) {
-                if (h.blocks[i].k != 3 || std::none_of(graph[i].begin(), graph[i].end(), [&](Link e) {
-                        return id[e.j] >= 0 && h.blocks[e.j].k == 3 && e.w >= theta * std::max(best[i], best[e.j]);
-                    }))
+                if (std::none_of(graph[i].begin(), graph[i].end(),
+                        [&](Link e) { return id[e.j] >= 0 && e.w >= theta * best[i]; }))
                     id[i] = 0;
             }
             for (int i = 0; i < n; ++i)
                 if (id[i] < 0) {
                     auto& row = graph[i];
-                    std::erase_if(row, [&](Link e) { return id[e.j] < 0 || h.blocks[e.j].k != 3; });
-                    auto r = [&](Link e) -> V { return h.blocks[e.j].position - h.blocks[i].position; };
+                    std::erase_if(row, [&](Link e) { return id[e.j] < 0; });
+                    auto r = [&](Link e) -> V { return groups[e.j].position - groups[i].position; };
                     auto strongest = std::max_element(row.begin(), row.end(), [](Link a, Link b) { return a.w < b.w; });
                     std::iter_swap(row.begin(), strongest);
                     // Pivoted modified Gram-Schmidt on unit secants from the strongest neighbor.
@@ -293,7 +272,20 @@ namespace thermo::detail {
                         ++rank;
                     }
                     if (!rank) {
-                        id[i] = 0;
+                        if (groups[i].k == 3)
+                            id[i] = 0;
+                        else
+                            bonds.push_back({i, row.front().j, M::Identity()});
+                        continue;
+                    }
+                    // Compressed coordinates coincide for equal masks. Scalar weights
+                    // reproduce admissible translations without mixing constrained components.
+                    if (groups[i].k < 3) {
+                        double sum = 0;
+                        for (size_t k = 0; k < used; ++k)
+                            sum += row[k].w / r(row[k]).norm();
+                        for (size_t k = 0; k < used; ++k)
+                            bonds.push_back({i, row[k].j, (row[k].w / r(row[k]).norm() / sum) * M::Identity()});
                         continue;
                     }
                     row.resize(used);
@@ -329,112 +321,50 @@ namespace thermo::detail {
             int count = 0;
             for (int i = 0; i < n; ++i)
                 if (id[i] >= 0) {
-                    const auto& g = h.blocks[i];
+                    const auto& g = groups[i];
                     id[i] = count;
-                    next.push_back({g.position, count, g.k});
+                    next.push_back({g.position, count, g.k, g.mask});
                     count += g.k;
                 }
-            if (count == h.A.rows())
-                throw std::runtime_error("AMG cannot reduce this graph with rigid interpolation");
+            if (count == rows)
+                return {};
             std::vector<Eigen::Triplet<double>> ts;
-            ts.reserve(3 * h.A.rows());
+            ts.reserve(3 * rows);
             for (int i = 0; i < n; ++i) {
-                auto g = h.blocks[i];
+                auto g = groups[i];
                 if (id[i] >= 0)
                     for (int d = 0; d < g.k; ++d)
                         ts.emplace_back(g.off + d, id[i] + d, 1.);
             }
             for (const auto& [i, j, B] : bonds)
-                for (int r = 0; r < 3; ++r)
-                    for (int c = 0; c < 3; ++c)
+                for (int r = 0; r < groups[i].k; ++r)
+                    for (int c = 0; c < groups[i].k; ++c)
                         if (std::abs(B(r, c)) > tol)
-                            ts.emplace_back(h.blocks[i].off + r, id[j] + c, B(r, c));
-            h.P.resize(h.A.rows(), count);
-            h.P.setFromTriplets(ts.begin(), ts.end());
+                            ts.emplace_back(groups[i].off + r, id[j] + c, B(r, c));
+            S transfer(rows, count);
+            transfer.setFromTriplets(ts.begin(), ts.end());
+            return transfer;
         }
 
         Mul stiffness;
-        static constexpr double q2_omega = 2.0 / 3.0;
         const FreeMask& active;
         mutable Field residual, correction;
+        BlockJacobi smoother;
         Data(const std::vector<Vec>& p, const std::vector<int>& order, const std::vector<Element>& elements,
-            const FreeMask& free, const Q1Blocks& quadrature, const std::optional<QuadraticLevel>& top,
-            int coarsest_dofs)
-            : active(free)
-        {
-            if (top) {
-                stiffness = top->apply;
-                residual.resize(p.size());
-                correction.resize(p.size());
-                build_smoother(order, top->blocks);
-            }
-            build_coarse_space(p, order, elements, quadrature, coarsest_dofs);
-        }
-
-        void build_smoother(const std::vector<int>& order, const Blocks& blocks)
-        {
-            using namespace std;
-            const int n = order.size();
-            work.resize(n);
-            tmp.resize(n);
-            factor.resize(n);
-            inv.resize(n);
-            vector<int> rank(n);
-            for (int i = 0; i < n; ++i)
-                rank[order[i]] = i;
-            struct Coupling {
-                int lo = -1;
-                M L = M::Zero();
-            };
-            vector<array<Coupling, 3>> e(n);
-            vector<M> D(n, M::Zero());
-            blocks([&](int i, int j, int d, const array<Vec, 3>& b) {
-                bool reverse = d >= 0 && rank[i] < rank[j];
-                int hi = reverse ? j : i, lo = reverse ? i : j;
-                if (d >= 0)
-                    e[hi][d].lo = lo;
-                for (int r = 0; r < 3; ++r)
-                    for (int c = 0; c < 3; ++c)
-                        if (active[i][r] && active[j][c]) {
-                            if (d < 0)
-                                D[i](r, c) += b[r][c];
-                            else if (reverse)
-                                e[hi][d].L(c, r) += b[r][c];
-                            else
-                                e[hi][d].L(r, c) += b[r][c];
-                        }
-            });
-            child.resize(n, {-1, -1, -1});
-            for (int i : order) {
-                M h = .5 * (D[i] + D[i].transpose());
-                for (int k = 0; k < 3; k++)
-                    if (!active[i][k])
-                        h(k, k) = 1;
-                Eigen::LLT<M> llt(h);
-                if (llt.info() != Eigen::Success)
-                    throw runtime_error("nonpositive Q2 diagonal block");
-                M m = llt.solve(M::Identity());
-                for (int k = 0; k < 3; k++)
-                    if (!active[i][k])
-                        m.row(k).setZero(), m.col(k).setZero();
-                D[i] = m;
-                inv[i] = m.cast<float>();
-                for (int d = 0; d < 3; ++d) {
-                    const auto& ed = e[i][d];
-                    if (ed.lo >= 0) {
-                        factor[i][d] = {ed.lo, (ed.L * D[ed.lo]).cast<float>()};
-                        child[ed.lo][d] = i;
-                    }
-                }
-            }
-        }
+            const FreeMask& free, const Q1Blocks& quadrature, const FineLevel& top, int coarsest_dofs)
+            : stiffness(top.apply)
+            , active(free)
+            , residual(p.size())
+            , correction(p.size())
+            , smoother(free, top.blocks, stiffness, residual, correction)
+        { build_coarse_space(p, order, elements, quadrature, top.linear_row, coarsest_dofs); }
 
         void build_coarse_space(const Field& p, const std::vector<int>& order, const std::vector<Element>& elements,
-            const Q1Blocks& quadrature, int coarsest_dofs)
+            const Q1Blocks& quadrature, const Q1Row& linear_row, int coarsest_dofs)
         {
             using namespace std;
             const int n = p.size();
-            const auto& local_corners = stiffness ? corners : linear_corners;
+            const auto& local_corners = linear_row ? linear_corners : corners;
             vector<int> vertex_at_fine(n, -1);
             for (const auto& e : elements)
                 for (int a : local_corners)
@@ -444,7 +374,7 @@ namespace thermo::detail {
                     vertex_at_fine[i] = int(vertices.size());
                     vertices.push_back({0, 0, i, {}});
                 }
-            if (stiffness) {
+            if (!linear_row) {
                 stencils.resize(n);
                 for (const auto& e : elements)
                     for (int a = 0; a < 27; ++a) {
@@ -488,11 +418,16 @@ namespace thermo::detail {
                 int k = nc - start;
                 if (!k)
                     continue;
-                ag.push_back({Eigen::Map<const V>(p[g.fine].data()), start, k});
+                ag.push_back({Eigen::Map<const V>(p[g.fine].data()), start, k,
+                    (g.dof[0] >= 0) + 2 * (g.dof[1] >= 0) + 4 * (g.dof[2] >= 0)});
             }
             if (nc == 0)
                 return;
-            // Both orders assemble the same constrained vertex graph.
+            if (linear_row) {
+                build_linear_space(ag, elements, linear_row, coarsest_dofs);
+                return;
+            }
+            // Q2 p-coarsens onto the constrained Q1 vertices.
             // At most eight hexahedra meet at a Cartesian vertex.
             struct Star {
                 array<int, 8> cells;
@@ -561,6 +496,210 @@ namespace thermo::detail {
             build_hierarchy(std::move(H), std::move(ag), coarsest_dofs);
         }
 
+        // Streaming Q1 Galerkin. For a Cartesian vertex the action of its element star has
+        // at most 27 block entries. Only this temporary row is materialized, never a fine A.
+        void build_linear_space(const std::vector<Group>& fine, const std::vector<Element>& elements,
+            const Q1Row& element_row, int coarsest_dofs)
+        {
+            using namespace std;
+            const int n = fine.size();
+            vector<int> group_at(active.size(), -1), owner(nc), component(nc);
+            for (const auto& v : vertices) {
+                int g = -1;
+                for (int d = 0; d < 3; ++d)
+                    if (v.dof[d] >= 0) {
+                        if (g < 0)
+                            g = int(lower_bound(fine.begin(), fine.end(), v.dof[d], [](const Group& b, int off) {
+                                return b.off < off;
+                            }) - fine.begin());
+                        owner[v.dof[d]] = group_at[v.fine] = g;
+                        component[v.dof[d]] = d;
+                    }
+            }
+            vector<array<int, 8>> stars(n);
+            for (auto& s : stars)
+                s.fill(-1);
+            for (int k = 0; k < int(elements.size()); ++k)
+                for (int a = 0; a < 8; ++a) {
+                    int g = group_at[elements[k].nodes[a]];
+                    if (g >= 0)
+                        stars[g][a] = k;
+                }
+            static constexpr auto offsets = [] {
+                array<array<int, 8>, 8> offsets {};
+                for (int a = 0; a < 8; ++a)
+                    for (int b = 0; b < 8; ++b) {
+                        int slot = 0, radix = 1;
+                        for (int d = 0; d < 3; ++d, radix *= 3)
+                            slot += radix * (1 + ((b >> d) & 1) - ((a >> d) & 1));
+                        offsets[a][b] = slot;
+                    }
+                return offsets;
+            }();
+            using Block = Eigen::Matrix<double, 3, 3, Eigen::RowMajor>;
+            auto visit = [&](int i, bool numeric, auto&& consume) {
+                array<int, 27> ids;
+                ids.fill(-1);
+                array<Block, 27> vals;
+                for (int a = 0; a < 8; ++a) {
+                    const int k = stars[i][a];
+                    if (k < 0)
+                        continue;
+                    ElementRow row;
+                    if (numeric)
+                        element_row(k, a, row);
+                    for (int b = 0; b < 8; ++b) {
+                        const int j = group_at[elements[k].nodes[b]];
+                        if (j < 0)
+                            continue;
+                        const int t = offsets[a][b];
+                        if (numeric) {
+                            Eigen::Map<const Block> block(row[b][0].data());
+                            if (ids[t] < 0)
+                                vals[t] = block;
+                            else
+                                vals[t] += block;
+                        }
+                        ids[t] = j;
+                    }
+                }
+                for (int t = 0; t < 27; ++t)
+                    if (ids[t] >= 0)
+                        consume(ids[t], vals[t]);
+            };
+            vector<Group> coarse;
+            {
+                vector<vector<Link>> graph(n);
+                vector<double> diag(n), best(n);
+#pragma omp parallel for schedule(static)
+                for (int i = 0; i < n; ++i) {
+                    const int mask = fine[i].mask;
+                    visit(i, true, [&](int j, const Block& a) {
+                        if (i == j) {
+                            for (int d = 0; d < 3; ++d)
+                                if (mask & (1 << d))
+                                    diag[i] += a(d, d);
+                        }
+                        else if (mask == fine[j].mask) {
+                            double w = 0.;
+                            for (int d = 0; d < 3; ++d)
+                                if (mask & (1 << d))
+                                    for (int e = 0; e < 3; ++e)
+                                        if (mask & (1 << e))
+                                            w += a(d, e) * a(d, e);
+                            if (w > 0.)
+                                graph[i].push_back({j, w});
+                        }
+                    });
+                    sort(graph[i].begin(), graph[i].end(), [](Link a, Link b) { return a.j < b.j; });
+                }
+#pragma omp parallel for schedule(static)
+                for (int i = 0; i < n; ++i)
+                    for (auto& [j, w] : graph[i]) {
+                        w = sqrt(w / (diag[i] * diag[j])) / (fine[i].position - fine[j].position).norm();
+                        best[i] = max(best[i], w);
+                    }
+                linearP = interpolation(fine, graph, best, coarse);
+                if (!linearP.cols()) {
+                    // A constraint mask can leave every free vertex isolated. Do not
+                    // quietly accept stalled coarsening above the normal terminal size.
+                    if (nc > coarsest_dofs)
+                        throw runtime_error("AMG cannot reduce this graph with rigid interpolation");
+                    nc = 0; // Tiny system: use the positive block Jacobi only; never assemble the fine matrix.
+                    return;
+                }
+            }
+            // W_i,c maps the compressed components of coarse node c to physical components at i.
+            struct W {
+                int j;
+                M b;
+            };
+            vector<vector<W>> weights(n);
+            vector<vector<int>> support(coarse.size());
+            for (int c = 0; c < int(coarse.size()); ++c)
+                for (int d = 0; d < coarse[c].k; ++d)
+                    for (S::InnerIterator t(linearP, coarse[c].off + d); t; ++t) {
+                        int i = owner[t.row()];
+                        auto& w = weights[i];
+                        if (w.empty() || w.back().j != c) {
+                            support[c].push_back(i);
+                            w.push_back({c, M::Zero()});
+                        }
+                        w.back().b(component[t.row()], d) = t.value();
+                    }
+            vector<vector<int>> pattern(coarse.size());
+#pragma omp parallel
+            {
+                vector<int> seen(coarse.size(), -1);
+#pragma omp for schedule(static)
+                for (int c = 0; c < int(coarse.size()); ++c) {
+                    auto& ids = pattern[c];
+                    for (int i : support[c])
+                        visit(i, false, [&](int j, const Block&) {
+                            for (const auto& w : weights[j])
+                                if (w.j >= c && seen[w.j] != c) {
+                                    seen[w.j] = c;
+                                    ids.push_back(w.j);
+                                }
+                        });
+                    sort(ids.begin(), ids.end());
+                }
+            }
+            S H(linearP.cols(), linearP.cols());
+            size_t nnz = 0;
+            for (int c = 0; c < int(coarse.size()); ++c)
+                for (int d = 0; d < coarse[c].k; ++d)
+                    for (int j : pattern[c])
+                        nnz += coarse[j].k - (j == c ? d : 0);
+            H.reserve(nnz);
+            for (int c = 0; c < int(coarse.size()); ++c)
+                for (int d = 0; d < coarse[c].k; ++d) {
+                    H.startVec(coarse[c].off + d);
+                    for (int j : pattern[c])
+                        for (int e = (c == j ? d : 0); e < coarse[j].k; ++e)
+                            H.insertBack(coarse[j].off + e, coarse[c].off + d) = 0.;
+                }
+            H.finalize();
+            // Each thread owns whole coarse columns. This avoids overlapping element
+            // writes, atomics, a global AP intermediate, and a mesh-sized triplet list.
+#pragma omp parallel
+            {
+                vector<int> pos(coarse.size());
+                vector<M> column;
+#pragma omp for schedule(static)
+                for (int c = 0; c < int(coarse.size()); ++c) {
+                    auto& ids = pattern[c];
+                    column.assign(ids.size(), M::Zero());
+                    for (int t = 0; t < int(ids.size()); ++t)
+                        pos[ids[t]] = t;
+                    for (int i : support[c]) {
+                        const auto& wi
+                            = find_if(weights[i].begin(), weights[i].end(), [&](const W& w) { return w.j == c; })->b;
+                        visit(i, true, [&](int j, const Block& a) {
+                            const M aik = a.transpose() * wi;
+                            for (const auto& w : weights[j])
+                                if (w.j >= c)
+                                    column[pos[w.j]].noalias() += w.b.transpose() * aik;
+                        });
+                    }
+                    for (int d = 0; d < coarse[c].k; ++d) {
+                        int offset = H.outerIndexPtr()[coarse[c].off + d];
+                        for (int t = 0; t < int(ids.size()); ++t)
+                            for (int e = (ids[t] == c ? d : 0); e < coarse[ids[t]].k; ++e)
+                                H.valuePtr()[offset++] = column[t](e, d);
+                    }
+                }
+            }
+            H.prune([](int, int, double v) { return v != 0.; });
+            H.makeCompressed();
+            H.data().squeeze();
+            vector<array<int, 8>>().swap(stars);
+            vector<vector<int>>().swap(pattern);
+            vector<vector<W>>().swap(weights);
+            vector<vector<int>>().swap(support);
+            build_hierarchy(std::move(H), std::move(coarse), coarsest_dofs);
+        }
+
         void build_hierarchy(S H, std::vector<Group> ag, int coarsest_dofs)
         {
             using namespace std;
@@ -569,8 +708,11 @@ namespace thermo::detail {
                 h.A.swap(H);
                 h.blocks.swap(ag);
                 coarsen(h, ag);
-                S product = h.A.selfadjointView<Eigen::Lower>() * h.P;
-                H = h.P.transpose() * product;
+                // A = L + L^T with a split diagonal. Never materialize the full fine matrix.
+                h.A.diagonal() *= .5;
+                S half = h.P.transpose() * (h.A * h.P);
+                h.A.diagonal() *= 2;
+                H = half + S(half.transpose());
                 H.prune([](int r, int c, double v) { return r >= c && v != 0.; });
                 H.makeCompressed();
                 H.data().squeeze();
@@ -588,52 +730,41 @@ namespace thermo::detail {
                 for (int d = 0; d < 3; ++d)
                     residual[i][d] = active[i][d] ? r[i][d] - residual[i][d] : 0.;
         }
-        void smooth(const Field& r, Field& z) const
-        {
-            // Damped symmetric Q2 relaxation, T = I - N + N^2.
-            sweep<false>(r, r, tmp);
-            sweep<false>(r, tmp, work);
-#pragma omp parallel for schedule(static)
-            for (int i = 0; i < int(r.size()); ++i) {
-                Eigen::Map<V> y(work[i].data());
-                y = (q2_omega * inv[i].cast<double>() * y).eval();
-            }
-            sweep<true>(work, work, tmp);
-            sweep<true>(work, tmp, z);
-        }
         void apply(const Field& r, Field& z) const
         {
-            if (!stiffness) {
-                // Q1 unknowns already live on the AMG vertices. Pack free components only.
-                EV rhs(nc);
-                for (const auto& v : vertices)
-                    for (int d = 0; d < 3; ++d)
-                        if (v.dof[d] >= 0)
-                            rhs[v.dof[d]] = r[v.fine][d];
-                const EV x = cycle(0, rhs);
-                for (const auto& v : vertices)
-                    for (int d = 0; d < 3; ++d)
-                        z[v.fine][d] = v.dof[d] < 0 ? 0. : x[v.dof[d]];
-                return;
-            }
-            smooth(r, z);
+            smoother.apply(r, z);
             if (!nc)
                 return;
             update_residual(r, z);
-            const EV q = cycle(0, restrict(residual));
+            if (linearP.rows()) {
+                EV packed(linearP.rows());
+                for (const auto& v : vertices)
+                    for (int d = 0; d < 3; ++d)
+                        if (v.dof[d] >= 0)
+                            packed[v.dof[d]] = residual[v.fine][d];
+                packed = linearP * cycle(0, linearP.transpose() * packed);
+                for (const auto& v : vertices)
+                    for (int d = 0; d < 3; ++d)
+                        if (v.dof[d] >= 0)
+                            z[v.fine][d] += packed[v.dof[d]];
+            }
+            else {
+                const EV q = cycle(0, restrict(residual));
 #pragma omp parallel for schedule(static)
-            for (int i = 0; i < int(r.size()); ++i)
-                Eigen::Map<V>(z[i].data()) += prolong_node(i, q);
+                for (int i = 0; i < int(r.size()); ++i)
+                    Eigen::Map<V>(z[i].data()) += prolong_node(i, q);
+            }
+
             update_residual(r, z);
-            smooth(residual, correction);
+            smoother.apply(residual, correction);
 #pragma omp parallel for schedule(static)
             for (int i = 0; i < int(r.size()); ++i)
                 Eigen::Map<V>(z[i].data()) += Eigen::Map<const V>(correction[i].data());
         }
     };
     Preconditioner::Preconditioner(const std::vector<Vec>& points, const std::vector<int>& order,
-        const std::vector<Element>& elements, const FreeMask& free, const Q1Blocks& quadrature,
-        const std::optional<QuadraticLevel>& top, int coarsest_dofs)
+        const std::vector<Element>& elements, const FreeMask& free, const Q1Blocks& quadrature, const FineLevel& top,
+        int coarsest_dofs)
         : data(std::make_unique<Data>(points, order, elements, free, quadrature, top, coarsest_dofs))
     {
     }

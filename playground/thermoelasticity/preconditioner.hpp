@@ -4,7 +4,7 @@
 namespace thermo::detail {
     inline constexpr std::array<int, 8> corners {0, 2, 6, 8, 18, 20, 24, 26};
     using FreeMask = std::vector<std::array<bool, 3>>;
-    using Emit = std::function<void(int, int, int, const std::array<Vec, 3>&)>;
+    using Emit = std::function<void(int, const std::array<Vec, 3>&)>;
     using Blocks = std::function<void(const Emit&)>;
     using Q1Emit = std::function<void(int,int,const std::array<Vec,3>&)>;
     using Q1Blocks = std::function<void(const Q1Emit&)>;
