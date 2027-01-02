@@ -1,5 +1,6 @@
 #include "preconditioner.hpp"
 #include "block_jacobi.hpp"
+#include "smoothed_aggregation.hpp"
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
 #include <algorithm>
@@ -767,9 +768,22 @@ namespace thermo::detail {
     Preconditioner::Preconditioner(const std::vector<Vec>& points, const std::vector<int>& order,
         const std::vector<Element>& elements, const FreeMask& free, const Q1Blocks& quadrature, const FineLevel& top,
         int coarsest_dofs)
-        : data(std::make_unique<Data>(points, order, elements, free, quadrature, top, coarsest_dofs))
     {
+        // Mixed masks need the component-aware interpolation of the original hierarchy.
+        if (top.linear_row && std::all_of(free.begin(), free.end(), [](auto f) {
+                return f[0] == f[1] && f[1] == f[2];
+            }) && std::count_if(free.begin(), free.end(), [](auto f) { return f[0]; }) * 3 > coarsest_dofs) {
+            aggregation = std::make_unique<sa::Hierarchy>(points, elements, free, top, coarsest_dofs);
+        } else {
+            data = std::make_unique<Data>(points, order, elements, free, quadrature, top, coarsest_dofs);
+        }
     }
     Preconditioner::~Preconditioner() = default;
-    void Preconditioner::apply(const Field& r, Field& z) const { data->apply(r, z); }
+    void Preconditioner::apply(const Field& r, Field& z) const {
+        if (aggregation)
+            aggregation->apply(r, z);
+        else
+            data->apply(r, z);
+    }
 }
+

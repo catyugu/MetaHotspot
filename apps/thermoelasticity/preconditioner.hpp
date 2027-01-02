@@ -16,9 +16,11 @@ namespace thermo::detail {
         Blocks blocks;
         Q1Row linear_row; // Supplied for the algebraic first transfer (Q1).
     };
+    namespace sa { struct Hierarchy; }
     class Preconditioner {
         struct Data;
         std::unique_ptr<Data> data;
+        std::unique_ptr<sa::Hierarchy> aggregation;
 
     public:
         Preconditioner(const std::vector<Vec>&, const std::vector<int>&, const std::vector<Element>&, const FreeMask&,
@@ -27,3 +29,4 @@ namespace thermo::detail {
         void apply(const std::vector<Vec>&, std::vector<Vec>&) const;
     };
 }
+

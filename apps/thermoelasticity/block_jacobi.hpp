@@ -8,47 +8,47 @@
 #include <vector>
 
 namespace thermo::detail {
-    class BlockJacobi {
-        using V = Eigen::Vector3d;
-        using M = Eigen::Matrix3d;
-        using Field = std::vector<std::array<double, 3>>;
-        std::vector<Eigen::Matrix3f> inverse;
+    template <int N> class JacobiBlocks {
+        using V = Eigen::Matrix<double, N, 1>;
+        using M = Eigen::Matrix<double, N, N>;
+        using Field = std::vector<std::array<double, N>>;
+        std::vector<Eigen::Matrix<float, N, N>> inverse;
         double omega = 1;
 
-    public:
-        void apply(const Field& r, Field& z) const
-        {
+      public:
+        M weight(int i) const { return omega * inverse[i].template cast<double>(); }
+        void apply(const Field& r, Field& z) const {
 #pragma omp parallel for schedule(static)
             for (int i = 0; i < int(r.size()); ++i)
-                Eigen::Map<V>(z[i].data()) = omega * (inverse[i].cast<double>() * Eigen::Map<const V>(r[i].data()));
+                Eigen::Map<V>(z[i].data()) =
+                    omega * (inverse[i].template cast<double>() * Eigen::Map<const V>(r[i].data()));
         }
 
         template <class Mask, class Blocks, class Multiply>
-        BlockJacobi(const Mask& free, const Blocks& blocks, const Multiply& multiply, Field& r, Field& q)
-            : inverse(free.size())
-        {
+        JacobiBlocks(const Mask& free, const Blocks& blocks, const Multiply& multiply, Field& r, Field& q)
+            : inverse(free.size()) {
             const int n = int(free.size());
             {
                 std::vector<M> diag(n, M::Zero());
                 blocks([&](int i, const auto& b) {
-                    for (int j = 0; j < 3; ++j)
-                        for (int k = 0; k < 3; ++k)
+                    for (int j = 0; j < N; ++j)
+                        for (int k = 0; k < N; ++k)
                             if (free[i][j] && free[i][k])
                                 diag[i](j, k) += b[j][k];
                 });
                 for (int i = 0; i < n; ++i) {
                     M h = .5 * (diag[i] + diag[i].transpose());
-                    for (int j = 0; j < 3; ++j)
+                    for (int j = 0; j < N; ++j)
                         if (!free[i][j])
                             h(j, j) = 1;
                     Eigen::LLT<M> llt(h);
                     if (llt.info() != Eigen::Success)
                         throw std::runtime_error("Nonpositive nodal stiffness block");
                     M m = llt.solve(M::Identity());
-                    for (int j = 0; j < 3; ++j)
+                    for (int j = 0; j < N; ++j)
                         if (!free[i][j])
                             m.row(j).setZero(), m.col(j).setZero();
-                    inverse[i] = m.cast<float>();
+                    inverse[i] = m.template cast<float>();
                     if (!inverse[i].allFinite())
                         throw std::runtime_error("Invalid inverse nodal stiffness block");
                 }
@@ -61,7 +61,7 @@ namespace thermo::detail {
             std::minstd_rand random;
             bool any = false;
             for (int i = 0; i < n; ++i)
-                for (int j = 0; j < 3; ++j) {
+                for (int j = 0; j < N; ++j) {
                     any |= free[i][j];
                     r[i][j] = free[i][j] ? double(random()) / random.max() - .5 : 0.;
                 }
@@ -94,7 +94,7 @@ namespace thermo::detail {
                 if (!(alpha[k] > 0) || !std::isfinite(alpha[k]))
                     throw std::runtime_error("Invalid stiffness Rayleigh quotient");
                 for (int i = 0; i < n; ++i)
-                    for (int j = 0; j < 3; ++j) {
+                    for (int j = 0; j < N; ++j) {
                         double y = r[i][j];
                         r[i][j] = free[i][j] ? aq[i][j] - alpha[k] * y - norm * previous[i][j] : 0.;
                         previous[i][j] = y;
@@ -110,4 +110,5 @@ namespace thermo::detail {
                 throw std::runtime_error("Invalid Jacobi damping");
         }
     };
-}
+    using BlockJacobi = JacobiBlocks<3>;
+} // namespace thermo::detail
