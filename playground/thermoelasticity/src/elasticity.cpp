@@ -1,11 +1,13 @@
-#include "thermo.hpp"
-#include "preconditioner.hpp"
+#include "element.hpp"
+#include "multigrid.hpp"
+#include "pcg.hpp"
+#include "statistics.hpp"
 
 #include <Eigen/Dense>
 #include <algorithm>
 #include <chrono>
-#include <memory>
 #include <cmath>
+#include <memory>
 #include <stdexcept>
 
 namespace thermo {
@@ -43,62 +45,36 @@ namespace thermo {
         return strain;
     }
 
-    namespace {
-        using Local = array<Vec, 27>;
+    template <int P> struct Elasticity {
+        using Result = thermo::Result<P>;
+        using Element = thermo::Element<P>;
         using Field = vector<Vec>;
         using Clock = chrono::steady_clock;
-
-        int id(Index i, Index n) { return i[0] + n[0] * (i[1] + n[1] * i[2]); }
-        Index digit(int k) { return {k % 3, k / 3 % 3, k / 9}; }
-
-        struct Basis {
-            Local gradient;
-            double weight;
-        };
-
-        // Reference cell [0,1]^3. The same basis serves integration and stress recovery.
-        array<Basis, 27> basis(bool gauss)
-        {
-            double h = gauss ? sqrt(0.15) : 0.5;
-            Vec x {0.5 - h, 0.5, 0.5 + h}, w {5. / 18, 4. / 9, 5. / 18};
-            array<Basis, 27> result;
-            for (int q = 0; q < 27; ++q) {
-                auto [i, j, k] = digit(q);
-                result[q].weight = w[i] * w[j] * w[k];
-                for (int a = 0; a < 27; ++a) {
-                    Vec f, d;
-                    for (int r = 0; r < 3; ++r) {
-                        double s = x[digit(q)[r]];
-                        int m = digit(a)[r];
-                        f[r] = Vec {(1 - s) * (1 - 2 * s), 4 * s * (1 - s), s * (2 * s - 1)}[m];
-                        d[r] = Vec {4 * s - 3, 4 - 8 * s, 4 * s - 1}[m];
-                    }
-                    result[q].gradient[a] = {d[0] * f[1] * f[2], f[0] * d[1] * f[2], f[0] * f[1] * d[2]};
-                }
-            }
-            return result;
-        }
-
-        double interpolate(const array<double, 8>& t, Vec x)
+        using Local = typename Hex<P>::Local;
+        using Basis = typename Hex<P>::Basis;
+        static constexpr int N = node_count<P>;
+        static Index digit(int k) { return Hex<P>::digit(k); }
+        static int id(Index i, Index n) { return i[0] + n[0] * (i[1] + n[1] * i[2]); }
+        static double interpolate(const array<double, 8>& t, Vec x)
         {
             auto face = [&](int i) { return lerp(lerp(t[i], t[i + 1], x[0]), lerp(t[i + 2], t[i + 3], x[0]), x[1]); };
             return lerp(face(0), face(4), x[2]);
         }
 
-        Vec size_of(const Result& r, const Element& e)
+        static Vec size_of(const Result& r, const Element& e)
         {
             Vec h;
             for (int d = 0; d < 3; ++d)
-                h[d] = r.points[e.nodes[26]][d] - r.points[e.nodes[0]][d];
+                h[d] = r.points[e.nodes[N - 1]][d] - r.points[e.nodes[0]][d];
             return h;
         }
 
         using Jacobian = Eigen::Matrix3d;
-        Jacobian inverse_map(const Result& r, const Element& e, const Local& g, double& det)
+        static Jacobian inverse_map(const Result& r, const Element& e, const Local& g, double& det)
         {
             Jacobian j = Jacobian::Zero();
             Eigen::Map<const Eigen::Vector3d> origin(r.points[e.nodes[0]].data());
-            for (int a = 0; a < 27; ++a) {
+            for (int a = 0; a < N; ++a) {
                 Eigen::Map<const Eigen::Vector3d> point(r.points[e.nodes[a]].data());
                 j.noalias() += (point - origin) * Eigen::Map<const Eigen::RowVector3d>(g[a].data());
             }
@@ -108,7 +84,7 @@ namespace thermo {
             return j.inverse().transpose();
         }
 
-        template <size_t N> void transform_gradients(array<Vec, N>& g, const Jacobian& map)
+        template <size_t Count> static void transform_gradients(array<Vec, Count>& g, const Jacobian& map)
         {
             for (auto& a : g) {
                 Eigen::Map<Eigen::Vector3d> v(a.data());
@@ -130,7 +106,7 @@ namespace thermo {
             static Voigt strain(const Local& u, const Local& g, Vec inv)
             {
                 array<Vec, 3> du {};
-                for (int a = 0; a < 27; ++a)
+                for (int a = 0; a < N; ++a)
                     for (int i = 0; i < 3; ++i)
                         for (int j = 0; j < 3; ++j)
                             du[i][j] += u[a][i] * g[a][j];
@@ -147,24 +123,24 @@ namespace thermo {
                 for (auto& row : rows)
                     for (int j = 0; j < 3; ++j)
                         row[j] *= inv[j];
-                for (int a = 0; a < 27; ++a)
+                for (int a = 0; a < N; ++a)
                     for (int i = 0; i < 3; ++i)
                         f[a][i] += rows[i][0] * g[a][0] + rows[i][1] * g[a][1] + rows[i][2] * g[a][2];
             }
 
             struct Cell {
                 Vec inv;
-                array<Matrix, 27> weighted;
-                unique_ptr<array<Jacobian, 27>> maps;
+                array<Matrix, N> weighted;
+                unique_ptr<array<Jacobian, N>> maps;
             };
 
             vector<Cell> data;
             detail::FreeMask active;
-            array<Local, 27> gradients;
+            array<Local, N> gradients;
             void apply_cell(const Cell& cell, const Local& local, Local& f) const
             {
                 Local mapped;
-                for (int q = 0; q < 27; ++q) {
+                for (int q = 0; q < N; ++q) {
                     if (cell.maps) {
                         mapped = gradients[q];
                         transform_gradients(mapped, (*cell.maps)[q]);
@@ -174,13 +150,25 @@ namespace thermo {
                     scatter_stress(f, g, s, cell.inv);
                 }
             }
+            // Stream one Q1 block row using the same material and quadrature as apply().
+            void linear_row(int k, int a, detail::ElementRow& row) const
+            {
+                const auto& cell = data[k];
+                for (int d = 0; d < 3; ++d) {
+                    Local x {}, y {};
+                    x[a][d] = 1;
+                    apply_cell(cell, x, y);
+                    for (int b = 0; b < 8; ++b)
+                        row[b][d] = y[b];
+                }
+            }
             // Exact Q1 Galerkin integrals on the original Q2 Gauss rule and constitutive data.
             // The local 24x24 work array is only a per-thread quadrature accumulator, never stored across cells.
             void q1_blocks(const Result& result, const array<vector<int>, 8>& colors, const detail::Q1Emit& emit) const
             {
                 constexpr int v[3][3] = {{0, 5, 4}, {5, 1, 3}, {4, 3, 2}};
-                array<array<Vec, 8>, 27> ref;
-                for (int q = 0; q < 27; ++q) {
+                array<array<Vec, 8>, N> ref;
+                for (int q = 0; q < N; ++q) {
                     auto a = digit(q);
                     Vec x {0.5 + sqrt(.15) * (a[0] - 1), 0.5 + sqrt(.15) * (a[1] - 1), 0.5 + sqrt(.15) * (a[2] - 1)};
                     for (int n = 0; n < 8; ++n) {
@@ -203,10 +191,10 @@ namespace thermo {
                             const auto& e = result.elements[k];
                             int ids[8];
                             for (int a = 0; a < 8; ++a)
-                                ids[a] = e.nodes[detail::corners[a]];
+                                ids[a] = e.nodes[P == 1 ? a : detail::corners[a]];
                             Eigen::Matrix<double, 24, 24> local = Eigen::Matrix<double, 24, 24>::Zero();
                             Eigen::Matrix<double, 6, 24> b;
-                            for (int q = 0; q < 27; ++q) {
+                            for (int q = 0; q < N; ++q) {
                                 auto grad = ref[q];
                                 if (cell.maps)
                                     transform_gradients(grad, (*cell.maps)[q]);
@@ -242,17 +230,17 @@ namespace thermo {
                         int k = group[k0];
                         const auto& cell = data[k];
                         const auto& nodes = result.elements[k].nodes;
-                        array<Local, 27> mapped;
+                        array<Local, N> mapped;
                         if (cell.maps) {
                             mapped = gradients;
-                            for (int q = 0; q < 27; ++q)
+                            for (int q = 0; q < N; ++q)
                                 transform_gradients(mapped[q], (*cell.maps)[q]);
                         }
                         const auto& physical = cell.maps ? mapped : gradients;
-                        for (int a = 0; a < 27; ++a) {
+                        for (int a = 0; a < N; ++a) {
                             std::array<Vec, 3> block {};
                             for (int component = 0; component < 3; ++component) {
-                                for (int q = 0; q < 27; ++q) {
+                                for (int q = 0; q < N; ++q) {
                                     const auto& g = physical[q];
                                     double x = g[a][0] * cell.inv[0], y = g[a][1] * cell.inv[1],
                                            z = g[a][2] * cell.inv[2];
@@ -273,7 +261,7 @@ namespace thermo {
             void apply(const Result& result, const array<vector<int>, 8>& colors, const Field& u, Field& out) const
             {
                 fill(out.begin(), out.end(), Vec {});
-                // Same-color cells have disjoint Q2 nodes, so scatter needs no atomics.
+                // Same-color cells have disjoint nodes, so scatter needs no atomics.
 #ifdef _OPENMP
 #pragma omp parallel if (data.size() >= 256)
 #endif
@@ -288,14 +276,14 @@ namespace thermo {
                             const auto& nodes = result.elements[k].nodes;
                             Local local, f {};
                             bool nonzero = false;
-                            for (int a = 0; a < 27; ++a) {
+                            for (int a = 0; a < N; ++a) {
                                 local[a] = u[nodes[a]];
                                 nonzero |= local[a] != Vec {};
                             }
                             if (!nonzero)
                                 continue;
                             apply_cell(cell, local, f);
-                            for (int a = 0; a < 27; ++a)
+                            for (int a = 0; a < N; ++a)
                                 for (int j = 0; j < 3; ++j)
                                     out[nodes[a]][j] += f[a][j];
                         }
@@ -305,13 +293,18 @@ namespace thermo {
         };
 
         struct System : Kernel {
+            using Kernel::active;
+            using Kernel::data;
+            using Kernel::gradients;
+            using Kernel::multiply;
+            using Kernel::scatter_stress;
             Result result;
             Field rhs;
             Index fine;
             vector<int> order;
 
             array<vector<int>, 8> colors;
-            const array<Basis, 27> rule = basis(true);
+            const array<Basis, N> rule = Hex<P>::basis(true);
 
             void setup(const Model& model)
             {
@@ -327,7 +320,7 @@ namespace thermo {
                         if (!isfinite(axis[i]) || axis[i] <= axis[i - 1])
                             throw invalid_argument("Axes must strictly increase");
                     n[d] = int(axis.size());
-                    fine[d] = 2 * n[d] - 1;
+                    fine[d] = P * (n[d] - 1) + 1;
                 }
                 if ((!model.vertices.empty() && model.vertices.size() != model.temperature.size())
                     || model.temperature.size() != static_cast<size_t>(n[0]) * n[1] * n[2]
@@ -349,12 +342,12 @@ namespace thermo {
                             }
                             Element e {};
                             e.region = region;
-                            for (int a = 0; a < 27; ++a) {
+                            for (int a = 0; a < N; ++a) {
                                 auto [x, y, z] = digit(a);
-                                int& node = ids[id({2 * i + x, 2 * j + y, 2 * k + z}, fine)];
+                                int& node = ids[id({P * i + x, P * j + y, P * k + z}, fine)];
                                 if (node < 0) {
                                     node = int(result.points.size());
-                                    Vec p, local {0.5 * x, 0.5 * y, 0.5 * z};
+                                    Vec p, local {double(x) / P, double(y) / P, double(z) / P};
                                     Index base {i, j, k};
                                     for (int d = 0; d < 3; ++d) {
                                         if (model.vertices.empty()) {
@@ -364,7 +357,8 @@ namespace thermo {
                                         else {
                                             array<double, 8> values;
                                             for (int b = 0; b < 8; ++b)
-                                                values[b] = model.vertices[id({i + b % 2, j + b / 2 % 2, k + b / 4}, n)][d];
+                                                values[b]
+                                                    = model.vertices[id({i + b % 2, j + b / 2 % 2, k + b / 4}, n)][d];
                                             p[d] = interpolate(values, local);
                                         }
                                     }
@@ -381,7 +375,7 @@ namespace thermo {
                         order.push_back(i);
                 if (result.elements.empty())
                     throw invalid_argument("Empty mesh");
-                for (int q = 0; q < 27; ++q)
+                for (int q = 0; q < N; ++q)
                     gradients[q] = rule[q].gradient;
                 data.resize(result.elements.size());
                 rhs.resize(result.points.size());
@@ -412,17 +406,14 @@ namespace thermo {
                 auto h = size_of(result, e);
                 auto& cell = data[k];
                 if (!model.vertices.empty())
-                    cell.maps = make_unique<array<Jacobian, 27>>();
+                    cell.maps = make_unique<array<Jacobian, N>>();
                 cell.inv = cell.maps ? Vec {1, 1, 1} : Vec {1 / h[0], 1 / h[1], 1 / h[2]};
                 array<double, 8> t;
                 for (int a = 0; a < 8; ++a)
-                    t[a] = result.temperature[e.nodes[detail::corners[a]]];
+                    t[a] = result.temperature[e.nodes[P == 1 ? a : detail::corners[a]]];
                 Local load {};
-                for (int q = 0; q < 27; ++q) {
-                    Vec p;
-                    for (int d = 0; d < 3; ++d)
-                        p[d] = 0.5 + sqrt(0.15) * (digit(q)[d] - 1);
-                    double temp = interpolate(t, p);
+                for (int q = 0; q < N; ++q) {
+                    double temp = interpolate(t, rule[q].position);
                     auto& c = data[k].weighted[q];
                     c = law.stiffness(temp);
                     validate_stiffness(c);
@@ -438,110 +429,86 @@ namespace thermo {
                             v *= cell.maps ? rule[q].weight * det : rule[q].weight * h[0] * h[1] * h[2];
                     scatter_stress(load, g, multiply(c, law.thermal_strain(temp)), cell.inv);
                 }
-                for (int a = 0; a < 27; ++a)
+                for (int a = 0; a < N; ++a)
                     for (int j = 0; j < 3; ++j)
                         rhs[e.nodes[a]][j] += load[a][j];
             }
 
             void apply(const Field& u, Field& out) const { Kernel::apply(result, colors, u, out); }
         };
-        double dot(const Field& a, const Field& b)
+        static Result solve(const Model& model, double tolerance, int limit, int coarsest_dofs)
         {
-            double sum = 0;
-            for (size_t i = 0; i < a.size(); ++i)
-                for (int j = 0; j < 3; ++j)
-                    sum += a[i][j] * b[i][j];
-            return sum;
-        }
-    } // namespace
-
-    Result solve(const Model& model, double tolerance, int limit, int coarsest_dofs)
-    {
-        if (!(tolerance > 0 && tolerance < 1) || limit < 1)
-            throw invalid_argument("Invalid PCG controls");
-        auto start = Clock::now();
-        System sys;
-        sys.setup(model);
-        auto& result = sys.result;
-        auto& u = result.displacement;
-        detail::Preconditioner preconditioner(
-            result.points, sys.order, result.elements, sys.active,
-            [&](const Field& x, Field& y) { sys.Kernel::apply(result, sys.colors, x, y); },
-            [&](const detail::Emit& f) { sys.fine_blocks(result, sys.colors, f); },
-            [&](const detail::Q1Emit& f) { sys.q1_blocks(result, sys.colors, f); }, coarsest_dofs);
-        result.hierarchy = preconditioner.hierarchy();
-        auto ready = Clock::now();
-        result.setup_seconds = chrono::duration<double>(ready - start).count();
-        Field r(u.size()), p(u.size()), ap(u.size()), z(u.size());
-        auto residual = [&] {
-            sys.apply(u, ap);
-            for (size_t i = 0; i < u.size(); ++i)
-                for (int j = 0; j < 3; ++j)
-                    r[i][j] = sys.active[i][j] ? sys.rhs[i][j] - ap[i][j] : 0;
-            return sqrt(dot(r, r));
-        };
-        double initial = residual(), norm = initial, previous = 0;
-        if (!isfinite(initial))
-            throw runtime_error("Invalid initial residual");
-        while (norm > tolerance * initial) {
-            if (++result.iterations > limit)
-                throw runtime_error("PCG iteration limit exceeded");
-            preconditioner.apply(r, z);
-            double rho = dot(r, z);
-            if (!(rho > 0))
-                throw runtime_error("PCG preconditioner is not positive definite");
-            double beta = previous ? rho / previous : 0;
-            for (size_t i = 0; i < u.size(); ++i)
-                for (int j = 0; j < 3; ++j)
-                    p[i][j] = z[i][j] + beta * p[i][j];
-            sys.apply(p, ap);
-            double curvature = dot(p, ap);
-            if (!(curvature > 0))
-                throw runtime_error("PCG breakdown, check constraints");
-            double step = rho / curvature;
-            for (size_t i = 0; i < u.size(); ++i)
-                for (int j = 0; j < 3; ++j) {
-                    u[i][j] += step * p[i][j];
-                    if (sys.active[i][j])
-                        r[i][j] -= step * ap[i][j];
+            if (!(tolerance > 0 && tolerance < 1) || limit < 1 || coarsest_dofs < 1)
+                throw invalid_argument("Invalid PCG controls");
+            auto start = Clock::now();
+            System sys;
+            sys.setup(model);
+            auto& result = sys.result;
+            auto& u = result.displacement;
+            if constexpr (P == 1)
+                for (const auto& mask : sys.active)
+                    if (mask[0] != mask[1] || mask[1] != mask[2])
+                        throw invalid_argument("Q1 SA requires all components at a node to share the constraint mask");
+            detail::FineLevel fine;
+            fine.apply = [&](const Field& x, Field& y) { sys.apply(x, y); };
+            fine.blocks = [&](const detail::Emit& f) { sys.fine_blocks(result, sys.colors, f); };
+            auto preconditioner = [&] {
+                if constexpr (P == 1) {
+                    fine.linear_row = [&](int k, int a, detail::ElementRow& row) { sys.linear_row(k, a, row); };
+                    return detail::Aggregation(result, sys.active, fine, coarsest_dofs);
                 }
-            previous = rho;
-            norm = sqrt(dot(r, r));
-            if (norm <= tolerance * initial) {
-                norm = residual(); // Verify with a fresh K*u and restart if necessary.
-                previous = 0;
-            }
-            if (!isfinite(norm))
-                throw runtime_error("Nonfinite PCG residual");
-        }
-        result.residual = initial ? norm / initial : 0;
-        result.solve_seconds = chrono::duration<double>(Clock::now() - ready).count();
-        return std::move(result);
-    }
+                else
+                    return detail::Preconditioner(
+                        result.points, sys.order, result.elements, sys.active, fine.apply, fine.blocks,
+                        [&](const detail::Q1Emit& f) { sys.q1_blocks(result, sys.colors, f); }, coarsest_dofs);
+            }();
 
-    array<Voigt, 27> stress(const Model& model, const Result& r, const Element& e)
-    {
-        static const auto nodal = basis(false);
-        const auto& mat = model.materials[e.region];
-        auto h = size_of(r, e);
-        Local u;
-        for (int a = 0; a < 27; ++a)
-            u[a] = r.displacement[e.nodes[a]];
-        array<Voigt, 27> s;
-        for (int a = 0; a < 27; ++a) {
-            double t = r.temperature[e.nodes[a]];
-            auto g = nodal[a].gradient;
-            double det;
-            if (!model.vertices.empty()) {
-                transform_gradients(g, inverse_map(r, e, g, det));
-                h = {1, 1, 1};
-            }
-            auto v = Kernel::strain(u, g, {1 / h[0], 1 / h[1], 1 / h[2]});
-            auto th = mat.thermal_strain(t);
-            for (int j = 0; j < 6; ++j)
-                v[j] -= th[j];
-            s[a] = Kernel::multiply(mat.stiffness(t), v);
+            auto ready = Clock::now();
+            result.setup_seconds = chrono::duration<double>(ready - start).count();
+            detail::pcg(sys, preconditioner, u, result, tolerance, limit);
+            result.solve_seconds = chrono::duration<double>(Clock::now() - ready).count();
+            result.hierarchy = preconditioner.hierarchy();
+            result.hierarchy.front().dofs = result.free_dofs;
+            result.hierarchy.front().operator_nnz = detail::structural_nnz(result, sys.active);
+            return std::move(result);
         }
-        return s;
+
+        static array<Voigt, N> stress(const Model& model, const Result& r, const Element& e)
+        {
+            static const auto nodal = Hex<P>::basis(false);
+            const auto& mat = model.materials[e.region];
+            auto h = size_of(r, e);
+            Local u;
+            for (int a = 0; a < N; ++a)
+                u[a] = r.displacement[e.nodes[a]];
+            array<Voigt, N> s;
+            for (int a = 0; a < N; ++a) {
+                double t = r.temperature[e.nodes[a]];
+                auto g = nodal[a].gradient;
+                double det;
+                if (!model.vertices.empty()) {
+                    transform_gradients(g, inverse_map(r, e, g, det));
+                    h = {1, 1, 1};
+                }
+                auto v = Kernel::strain(u, g, {1 / h[0], 1 / h[1], 1 / h[2]});
+                auto th = mat.thermal_strain(t);
+                for (int j = 0; j < 6; ++j)
+                    v[j] -= th[j];
+                s[a] = Kernel::multiply(mat.stiffness(t), v);
+            }
+            return s;
+        }
+    };
+    template <int P> Result<P> solve(const Model& m, double tol, int limit, int coarse)
+    {
+        return Elasticity<P>::solve(m, tol, limit, coarse);
     }
-} // namespace thermo
+    template <int P> array<Voigt, node_count<P>> stress(const Model& m, const Result<P>& r, const Element<P>& e)
+    {
+        return Elasticity<P>::stress(m, r, e);
+    }
+    template Result<1> solve<1>(const Model&, double, int, int);
+    template array<Voigt, 8> stress<1>(const Model&, const Result<1>&, const Element<1>&);
+    template Result<2> solve<2>(const Model&, double, int, int);
+    template array<Voigt, 27> stress<2>(const Model&, const Result<2>&, const Element<2>&);
+}

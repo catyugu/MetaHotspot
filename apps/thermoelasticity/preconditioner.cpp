@@ -529,15 +529,15 @@ namespace thermo::detail {
                         stars[g][a] = k;
                 }
             static constexpr auto offsets = [] {
-                array<array<int, 8>, 8> offsets {};
+                array<array<int, 8>, 8> table {};
                 for (int a = 0; a < 8; ++a)
                     for (int b = 0; b < 8; ++b) {
                         int slot = 0, radix = 1;
                         for (int d = 0; d < 3; ++d, radix *= 3)
                             slot += radix * (1 + ((b >> d) & 1) - ((a >> d) & 1));
-                        offsets[a][b] = slot;
+                        table[a][b] = slot;
                     }
-                return offsets;
+                return table;
             }();
             using Block = Eigen::Matrix<double, 3, 3, Eigen::RowMajor>;
             auto visit = [&](int i, bool numeric, auto&& consume) {

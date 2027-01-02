@@ -14,7 +14,7 @@ if(NOT TARGET Eigen3::Eigen)
     )
 endif()
 
-add_library(thermo STATIC thermo.cpp preconditioner.cpp vtu.cpp)
+add_library(thermo STATIC src/elasticity.cpp src/multigrid.cpp src/aggregation.cpp src/vtu.cpp)
 
 target_link_libraries(thermo PRIVATE Eigen3::Eigen)
 
@@ -24,12 +24,13 @@ if(OpenMP_CXX_FOUND)
     target_link_libraries(thermo PUBLIC OpenMP::OpenMP_CXX)
 endif()
 
-add_executable(examples examples/main.cpp)
-target_link_libraries(examples PRIVATE thermo)
-add_executable(scale benchmark/scale.cpp)
-target_link_libraries(scale PRIVATE thermo)
-
+add_executable(thermoelasticity main.cpp)
+target_link_libraries(thermoelasticity PRIVATE thermo)
 if(WIN32)
-    target_link_libraries(examples PRIVATE psapi)
-    target_link_libraries(scale PRIVATE psapi)
+    target_link_libraries(thermoelasticity PRIVATE psapi)
 endif()
+
+execute_process(COMMAND git rev-parse --short HEAD
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    OUTPUT_VARIABLE revision OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+target_compile_definitions(thermoelasticity PRIVATE THERMO_REVISION="${revision}")

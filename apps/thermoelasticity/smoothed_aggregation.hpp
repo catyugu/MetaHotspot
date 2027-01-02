@@ -1,9 +1,10 @@
 #pragma once
 #include "block_jacobi.hpp"
-#include "preconditioner.hpp"
+#include "fine_level.hpp"
 #include <Eigen/Sparse>
 #include <algorithm>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 
 namespace thermo::detail::sa {
@@ -252,8 +253,9 @@ namespace thermo::detail::sa {
         decltype(FineLevel::apply) multiply;
         Eigen::SimplicialLDLT<Sparse> chol;
         vector<int> off;
-        Hierarchy(const vector<Vec>& points, const vector<Element>& elements, const FreeMask& free,
-            const FineLevel& fine, int limit)
+        size_t direct_nnz = 0;
+        template <class Elements> Hierarchy(
+            const FieldN<3>& points, const Elements& elements, const FreeMask& free, const FineLevel& fine, int limit)
             : multiply(fine.apply)
         {
             const int n = points.size();
@@ -284,15 +286,15 @@ namespace thermo::detail::sa {
                             stars[g][a] = k;
                     }
                 static constexpr auto offsets = [] {
-                    array<array<int, 8>, 8> offsets {};
+                    array<array<int, 8>, 8> table {};
                     for (int a = 0; a < 8; ++a)
                         for (int b = 0; b < 8; ++b) {
                             int slot = 0, radix = 1;
                             for (int d = 0; d < 3; ++d, radix *= 3)
                                 slot += radix * (1 + ((b >> d) & 1) - ((a >> d) & 1));
-                            offsets[a][b] = slot;
+                            table[a][b] = slot;
                         }
-                    return offsets;
+                    return table;
                 }();
                 using Block = Eigen::Matrix<double, 3, 3, Eigen::RowMajor>;
                 auto visit = [&](int i, auto&& consume) {
@@ -336,7 +338,7 @@ namespace thermo::detail::sa {
                     throw runtime_error("stalled aggregation");
                 prev = off.back();
                 auto& l = levels.emplace_back();
-                l.h = move(current);
+                l.h = std::move(current);
                 current = {};
                 {
                     vector<array<bool, 6>> mask(m);
@@ -373,6 +375,7 @@ namespace thermo::detail::sa {
                             if (off[i] + d >= off[e.j] + k)
                                 entries.emplace_back(off[i] + d, off[e.j] + k, e.a(d, k));
             H.setFromTriplets(entries.begin(), entries.end());
+            direct_nnz = 2 * H.nonZeros() - H.rows();
             chol.compute(H);
             if (chol.info() != Eigen::Success || chol.vectorD().minCoeff() <= 0)
                 throw runtime_error("coarse LDLT failed");

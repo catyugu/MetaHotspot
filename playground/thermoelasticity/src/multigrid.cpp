@@ -1,5 +1,5 @@
-#include "preconditioner.hpp"
-#include "../../apps/thermoelasticity/block_jacobi.hpp"
+#include "multigrid.hpp"
+#include "../../../apps/thermoelasticity/block_jacobi.hpp"
 #include <Eigen/Dense>
 #include <Eigen/Sparse>
 #include <algorithm>
@@ -333,9 +333,12 @@ namespace thermo::detail {
         FreeMask active;
         mutable Field residual, correction;
         BlockJacobi smoother;
-        Data(const std::vector<Vec>& p, const std::vector<int>& order, const std::vector<Element>& elements, const FreeMask& free, const Mul& A,
-            const Blocks& blocks, const Q1Blocks& quadrature, int coarsest_dofs)
-            : stiffness(A), active(free), residual(p.size()), correction(p.size())
+        Data(const std::vector<Vec>& p, const std::vector<int>& order, const std::vector<Element<2>>& elements,
+            const FreeMask& free, const Mul& A, const Blocks& blocks, const Q1Blocks& quadrature, int coarsest_dofs)
+            : stiffness(A)
+            , active(free)
+            , residual(p.size())
+            , correction(p.size())
             , smoother(free, blocks, stiffness, residual, correction)
         {
             using namespace std;
@@ -464,12 +467,18 @@ namespace thermo::detail {
                         throw runtime_error("Q1 Galerkin mismatch");
                 }
             }
+            size_t pn = 0;
+            for (const auto& v : vertices)
+                for (int d : v.dof)
+                    if (d >= 0)
+                        pn += v.end - v.begin;
+            stats.push_back({0, 0, pn});
             while (H.rows() > coarsest_dofs) {
                 auto& h = levels.emplace_back();
                 h.A.swap(H);
                 h.blocks.swap(ag);
                 coarsen(h, ag);
-                stats.push_back({size_t(h.A.rows()), size_t(h.A.nonZeros()), size_t(h.P.nonZeros())});
+                stats.push_back({size_t(h.A.rows()), size_t(2 * h.A.nonZeros() - h.A.rows()), size_t(h.P.nonZeros())});
                 S product = h.A.selfadjointView<Eigen::Lower>() * h.P;
                 H = h.P.transpose() * product;
                 H.prune([](int r, int c, double v) { return r >= c && v != 0.; });
@@ -477,7 +486,7 @@ namespace thermo::detail {
                 H.data().squeeze();
                 prepare(h);
             }
-            stats.push_back({size_t(H.rows()), 0, 0});
+            stats.push_back({size_t(H.rows()), size_t(2 * H.nonZeros() - H.rows()), 0});
             chol.compute(H);
             if (chol.info() != Eigen::Success || (chol.vectorD().array() <= 0).any())
                 throw runtime_error("coarsest not SPD");
@@ -506,8 +515,9 @@ namespace thermo::detail {
         }
     };
     Preconditioner::Preconditioner(const std::vector<Vec>& points, const std::vector<int>& order,
-        const std::vector<Element>& elements, const FreeMask& free, const std::function<void(const Field&, Field&)>& apply,
-        const Blocks& blocks, const Q1Blocks& quadrature, int coarsest_dofs)
+        const std::vector<Element<2>>& elements, const FreeMask& free,
+        const std::function<void(const Field&, Field&)>& apply, const Blocks& blocks, const Q1Blocks& quadrature,
+        int coarsest_dofs)
         : data(std::make_unique<Data>(points, order, elements, free, apply, blocks, quadrature, coarsest_dofs))
     {
     }

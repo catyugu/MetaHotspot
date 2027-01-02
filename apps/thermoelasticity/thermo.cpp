@@ -209,9 +209,9 @@ namespace thermo {
                                     for (int j = 0; j <= i; ++j) {
                                         array<Vec, 3> block;
                                         for (int a = 0; a < 3; ++a)
-                                            for (int b = 0; b < 3; ++b)
-                                                block[a][b]
-                                                    = .5 * (local(3 * i + a, 3 * j + b) + local(3 * j + b, 3 * i + a));
+                                            for (int col = 0; col < 3; ++col)
+                                                block[a][col] = .5
+                                                    * (local(3 * i + a, 3 * j + col) + local(3 * j + col, 3 * i + a));
                                         emit(ids[i], ids[j], block);
                                     }
                             }
@@ -528,8 +528,8 @@ namespace thermo {
                                 integrate(cell, q, law.thermal_strain(temp - model.reference)), cell.inv);
                         }
                         for (int a = 0; a < nodes; ++a)
-                            for (int j = 0; j < 3; ++j)
-                                rhs[e.nodes[a]][j] += load[a][j];
+                            for (int component = 0; component < 3; ++component)
+                                rhs[e.nodes[a]][component] += load[a][component];
                     }
                 }
                 void apply(const Field& u, Field& out) const { Kernel::apply(result, colors, u, out); }
