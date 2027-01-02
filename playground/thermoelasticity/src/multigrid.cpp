@@ -198,5 +198,6 @@ namespace thermo::detail {
     }
     const std::vector<LevelStats>& Preconditioner::hierarchy() const { return data->stats; }
     Preconditioner::~Preconditioner() = default;
+    void Preconditioner::multiply(const Field& x, Field& y) const { data->stiffness(x, y); }
     void Preconditioner::apply(const Field& r, Field& z) const { data->apply(r, z); }
 }

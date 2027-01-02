@@ -93,6 +93,7 @@ namespace thermo {
         }
 
         struct Kernel {
+            static constexpr int voigt[3][3] = {{0, 5, 4}, {5, 1, 3}, {4, 3, 2}};
             static Voigt multiply(const Matrix& c, const Voigt& v)
             {
                 Voigt s {};
@@ -154,7 +155,6 @@ namespace thermo {
             // The local 24x24 work array is only a per-thread quadrature accumulator, never stored across cells.
             void q1_blocks(const Result& result, const array<vector<int>, 8>& colors, const detail::Q1Emit& emit) const
             {
-                constexpr int v[3][3] = {{0, 5, 4}, {5, 1, 3}, {4, 3, 2}};
                 array<array<Vec, 8>, N> ref;
                 const auto rule = Hex<P>::basis(true);
                 for (int q = 0; q < N; ++q) {
@@ -190,7 +190,7 @@ namespace thermo {
                                 for (int a = 0; a < 8; ++a)
                                     for (int i = 0; i < 3; ++i)
                                         for (int j = 0; j < 3; ++j)
-                                            b(v[i][j], 3 * a + i) = grad[a][j] * cell.inv[j];
+                                            b(voigt[i][j], 3 * a + i) = grad[a][j] * cell.inv[j];
                                 Eigen::Map<const Eigen::Matrix<double, 6, 6, Eigen::RowMajor>> c(
                                     cell.weighted[q][0].data());
                                 Eigen::Matrix<double, 6, 24> cb = c * b;
@@ -227,20 +227,21 @@ namespace thermo {
                         const auto& physical = cell.maps ? mapped : gradients;
                         for (int a = 0; a < N; ++a) {
                             std::array<Vec, 3> block {};
-                            for (int component = 0; component < 3; ++component) {
-                                for (int q = 0; q < N; ++q) {
-                                    const auto& g = physical[q];
-                                    double x = g[a][0] * cell.inv[0], y = g[a][1] * cell.inv[1],
-                                           z = g[a][2] * cell.inv[2];
-                                    Voigt v = component == 0 ? Voigt {x, 0, 0, 0, z, y}
-                                        : component == 1     ? Voigt {0, y, 0, z, 0, x}
-                                                             : Voigt {0, 0, z, y, x, 0};
-                                    auto [xx, yy, zz, yz, xz, xy] = multiply(cell.weighted[q], v);
-                                    block[0][component] += xx * x + xy * y + xz * z;
-                                    block[1][component] += xy * x + yy * y + yz * z;
-                                    block[2][component] += xz * x + yz * y + zz * z;
-                                }
+                            // Each column of B_a has just three entries. Contract only the upper triangle.
+                            for (int q = 0; q < N; ++q) {
+                                const auto& c = cell.weighted[q];
+                                Vec g;
+                                for (int i = 0; i < 3; ++i)
+                                    g[i] = physical[q][a][i] * cell.inv[i];
+                                for (int i = 0; i < 3; ++i)
+                                    for (int j = i; j < 3; ++j)
+                                        for (int k = 0; k < 3; ++k)
+                                            for (int l = 0; l < 3; ++l)
+                                                block[i][j] += g[k] * c[voigt[i][k]][voigt[j][l]] * g[l];
                             }
+                            for (int i = 0; i < 3; ++i)
+                                for (int j = 0; j < i; ++j)
+                                    block[i][j] = block[j][i];
                             emit(nodes[a], block);
                         }
                     }
@@ -433,7 +434,19 @@ namespace thermo {
             sys.setup(model);
             auto& result = sys.result;
             auto& u = result.displacement;
-            detail::Q1Blocks integrate = [&](const detail::Q1Emit& f) { sys.q1_blocks(result, sys.colors, f); };
+            // The assembled Q1 operator has constrained columns removed. Lift prescribed values first.
+            if constexpr (P == 1) {
+                Field lift(u.size());
+                sys.apply(u, lift);
+                for (size_t i = 0; i < u.size(); ++i)
+                    for (int d = 0; d < 3; ++d)
+                        sys.rhs[i][d] -= lift[i][d];
+            }
+            detail::Q1Blocks integrate = [&](const detail::Q1Emit& f) {
+                sys.q1_blocks(result, sys.colors, f);
+                if constexpr (P == 1)
+                    vector<typename Kernel::Cell>().swap(sys.data);
+            };
             auto preconditioner = [&] {
                 if constexpr (P == 1)
                     return detail::Aggregation(result.points, sys.active, integrate, coarsest_dofs);

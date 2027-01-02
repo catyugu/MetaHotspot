@@ -19,7 +19,7 @@ namespace thermo::detail {
         using namespace std;
         Field r(u.size()), p(u.size()), ap(u.size()), z(u.size());
         auto residual = [&] {
-            sys.apply(u, ap);
+            preconditioner.multiply(u, ap);
             for (size_t i = 0; i < u.size(); ++i)
                 for (int j = 0; j < 3; ++j)
                     r[i][j] = sys.active[i][j] ? sys.rhs[i][j] - ap[i][j] : 0;
@@ -39,7 +39,7 @@ namespace thermo::detail {
             for (size_t i = 0; i < u.size(); ++i)
                 for (int j = 0; j < 3; ++j)
                     p[i][j] = z[i][j] + beta * p[i][j];
-            sys.apply(p, ap);
+            preconditioner.multiply(p, ap);
             double curvature = dot(p, ap);
             if (!(curvature > 0))
                 throw runtime_error("PCG breakdown, check constraints");

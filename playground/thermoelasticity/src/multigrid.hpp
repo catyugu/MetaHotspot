@@ -24,6 +24,7 @@ namespace thermo::detail {
             const FreeMask&, const std::function<void(const std::vector<Vec>&, std::vector<Vec>&)>&, const Blocks&,
             const Q1Blocks&, int coarsest_dofs = 5000);
         ~Preconditioner();
+        void multiply(const std::vector<Vec>&, std::vector<Vec>&) const;
         const std::vector<LevelStats>& hierarchy() const;
         void apply(const std::vector<Vec>&, std::vector<Vec>&) const;
     };
