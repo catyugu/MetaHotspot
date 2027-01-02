@@ -11,7 +11,7 @@ export OMP_NUM_THREADS=4
 python benchmark/run.py --size 10K 100K --threads 4
 ```
 
-Visual Studio 使用 `build/Release/thermoelasticity.exe`。PowerShell 用 `$env:OMP_NUM_THREADS=4`。原 examples 和 scale 合并为一个入口，默认单次求解 Q2、1M、相对容差 1e-7。用 `--tol` 调整，`--json` 输出单条机器可读记录，显式传入 `--vtu PATH` 才写文件。
+Visual Studio 使用 `build/Release/thermoelasticity.exe`。PowerShell 用 `$env:OMP_NUM_THREADS=4`。默认单次求解 Q2、1M、相对容差 1e-7。用 `--tol` 调整，`--json` 输出单条机器可读记录，显式传入 `--vtu PATH` 才写文件。
 
 ## 网格与比较口径
 
@@ -21,19 +21,37 @@ Visual Studio 使用 `build/Release/thermoelasticity.exe`。PowerShell 用 `$env
 - `--refine 2` 将以上分配的每段单元数翻倍。要比较同一单元网格的 Q1/Q2，请明确指定全部三轴。要比较相近自由度，保留档位默认密度。收敛研究应固定初始网格，逐级加密。
 - 两例参考温度为 25 °C，在 x=0 端面约束三向位移，双层板夹紧两层，封装在该端面只夹紧基板。封装另在整个底面 z=0 约束竖向位移，夹持端以外的底面节点可沿 x、y 滑动。其余外表面自由。
 
+## 批量运行与指标定义
+
+在本目录运行 `benchmark/run.py`，使用 Python 3.10+ 标准库。默认两个算例、两个阶次、1M/2M/4M，4 线程，每组一次。每次启动独立进程，串行执行。Windows 自动查找 build/Release 下的可执行文件。
+
+```sh
+python benchmark/run.py
+python benchmark/run.py --case plate --size 10K --nx 12 --ny 10 --nz 2 --refine 1 2 4
+python benchmark/run.py --case package --order 1 --size 1M 2M --threads 8 --repeat 3 --exe base=old/thermoelasticity new=build/thermoelasticity --out build/compare
+```
+
+同一轮各版本依次运行，均须支持当前 JSON 接口。每次执行覆盖输出目录中的 runs.jsonl 和 summary.csv，默认写入 build/results。前者记录每次的参数、配置 CMake 时的 Git 版本、可执行文件 SHA-256、实际网格、各层规模和物理量。后者按组取中位数，百分比为相对第一个版本的变化，耗时下降为负值。中途失败返回非零，已写入的记录保留。多轴完全指定时只传一个 size，避免重复运行。
+
+- setup_s 含有限元系统、预条件和最粗层分解。solve_s 含 PCG 和真实残差复核。total_s 为二者之和，不含算例生成、报告统计、应力恢复与 VTU。峰值内存取进程峰值工作集或 RSS，单位 MiB，无法读取时为 0。
+- levels 从实际细层到直接求解层。grid_complexity 和 operator_complexity 分别为各层自由度或结构非零元之和除以首层值。细层按自由分量共享单元的节点对去重，无需装配。粗层按完整对称结构计数，SA 块只计有效秩的标量槽。延拓另列，不计入算子复杂度。结构计数不等于实际存储字节数。
+- 同误差比较时，用独立加密结果作为参考，按位移容差筛选满足要求的最低成本网格。封装逐网格重新采样温度，误差包含温度插值贡献。尖角处峰值应力对网格敏感。
+
+[实验台账](RECORDS.md)
+
 ## 代码导航
 
-| 文件 | 修改内容 |
-| --- | --- |
-| cases/plate.hpp、package.hpp | 层尺寸、材料、温度载荷 |
-| cases/stack.hpp | 切分、网格和约束 |
-| src/model.hpp、element.hpp | 模型、求解结果与单元基函数 |
-| src/elasticity.cpp | 积分、矩阵自由算子、首层接口、应力恢复 |
-| src/pcg.hpp | PCG 和真实残差复核 |
-| src/aggregation.cpp | 对称块行、共享 SA-AMG 接口及统计 |
-| src/multigrid.cpp | Q2 降阶、首层校验与 V 循环 |
-| src/statistics.hpp、report.hpp | 非零元计数与报告 |
-| benchmark/run.py | 串行批量运行和多版本比较 |
+| 文件                           | 修改内容                               |
+| ------------------------------ | -------------------------------------- |
+| cases/plate.hpp、package.hpp   | 层尺寸、材料、温度载荷                 |
+| cases/stack.hpp                | 切分、网格和约束                       |
+| src/model.hpp、element.hpp     | 模型、求解结果与单元基函数             |
+| src/elasticity.cpp             | 积分、矩阵自由算子、首层接口、应力恢复 |
+| src/pcg.hpp                    | PCG 和真实残差复核                     |
+| src/aggregation.cpp            | 对称块行、共享 SA-AMG 接口及统计       |
+| src/multigrid.cpp              | Q2 降阶、首层校验与 V 循环             |
+| src/statistics.hpp、report.hpp | 非零元计数与报告                       |
+| benchmark/run.py               | 串行批量运行和多版本比较               |
 
 ## 物理模型
 
@@ -94,5 +112,3 @@ Q2 顶层使用 [Lottes 的第四类 Chebyshev 平滑](https://arxiv.org/abs/220
 
 参考 [Vaněk、Mandel 和 Brezina 的平滑聚合方法](https://ntrs.nasa.gov/citations/19970006617)
 及 [PETSc GAMG 的平方图粗化和弹性近核接口](https://petsc.org/main/manualpages/PC/PCGAMGAGG/)。
-
-[批量运行与指标定义](benchmark/README.md)
