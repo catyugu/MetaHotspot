@@ -163,6 +163,11 @@ namespace thermo::detail::sa {
                             W v = -d * e.a;
                             if (e.j == id[i])
                                 v += B[i];
+                            // Remove roundoff in constrained rows of the local QR basis.
+                            if (rank[i] < N)
+                                for (int component = 0; component < N; ++component)
+                                    if (d(component, component) == 0)
+                                        v.row(component).setZero();
                             p[i].push_back({e.j, v});
                             pos[e.j] = -1;
                         }
@@ -274,6 +279,9 @@ namespace thermo::detail::sa {
                 for (int i = 0; i < n; i++) {
                     auto [x, y, z] = points[i];
                     B[i] << 1, 0, 0, 0, z, -y, 0, 1, 0, -z, 0, x, 0, 0, 1, y, -x, 0;
+                    for (int d = 0; d < 3; ++d)
+                        if (!free[i][d])
+                            B[i].row(d).setZero();
                 }
                 auto& element_row = fine.linear_row;
                 vector<array<int, 8>> stars(n);

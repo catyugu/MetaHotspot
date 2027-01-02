@@ -24,7 +24,8 @@ namespace thermo::detail {
                     stats.back().prolongation_nnz += rank(i) * columns;
                 }
         };
-        count_transfer(impl->top.p, [](size_t) { return 3; }, 0);
+        count_transfer(
+            impl->top.p, [&](size_t i) { return (impl->top.jac->weight(int(i)).diagonal().array() != 0).count(); }, 0);
         for (size_t k = 0; k < impl->levels.size(); ++k) {
             auto& l = impl->levels[k];
             auto& h = l.h;

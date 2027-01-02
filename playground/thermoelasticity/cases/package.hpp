@@ -24,7 +24,7 @@ namespace examples {
     inline Model package(Mesh mesh)
     {
         auto silicon = isotropic(130e9, .28, 2.6e-6);
-        return stack(
+        auto model = stack(
             {
                 {{14, 12, .60}, substrate()},
                 {{10, 8, .08}, isotropic(8e9, .32, 28e-6)}, // underfill
@@ -36,5 +36,8 @@ namespace examples {
                 double dx = x - 8, dy = y - 5, dz = z - 1.03;
                 return 45 + 65 * std::exp(-(dx * dx + dy * dy) / 9 - dz * dz);
             });
+        // Clamp the substrate end and support the bottom without tangential restraint.
+        model.prescribed = [](Vec p) { return p[0] == 0 ? Vec {} : Vec {NAN, NAN, p[2] == 0 ? 0. : NAN}; };
+        return model;
     }
 }

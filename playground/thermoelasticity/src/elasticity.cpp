@@ -445,10 +445,6 @@ namespace thermo {
             sys.setup(model);
             auto& result = sys.result;
             auto& u = result.displacement;
-            if constexpr (P == 1)
-                for (const auto& mask : sys.active)
-                    if (mask[0] != mask[1] || mask[1] != mask[2])
-                        throw invalid_argument("Q1 SA requires all components at a node to share the constraint mask");
             detail::FineLevel fine;
             fine.apply = [&](const Field& x, Field& y) { sys.apply(x, y); };
             fine.blocks = [&](const detail::Emit& f) { sys.fine_blocks(result, sys.colors, f); };
