@@ -33,45 +33,6 @@ namespace examples {
     }
 
     using namespace thermo;
-    template <int P> double warpage(const Model&, const Result<P>& r)
-    {
-        double x = 0, y = 0, w = 0, n = 0;
-        auto bottom = [&](auto visit) {
-            for (size_t i = 0; i < r.points.size(); ++i) {
-                auto p = r.points[i];
-                if (p[2] == 0)
-                    visit(p[0], p[1], r.displacement[i][2]);
-            }
-        };
-        bottom([&](double a, double b, double c) {
-            x += a;
-            y += b;
-            w += c;
-            ++n;
-        });
-        x /= n;
-        y /= n;
-        w /= n;
-        double xx = 0, xy = 0, yy = 0, xw = 0, yw = 0;
-        bottom([&](double a, double b, double c) {
-            a -= x;
-            b -= y;
-            c -= w;
-            xx += a * a;
-            xy += a * b;
-            yy += b * b;
-            xw += a * c;
-            yw += b * c;
-        });
-        double det = xx * yy - xy * xy, dx = (yy * xw - xy * yw) / det, dy = (xx * yw - xy * xw) / det;
-        double lo = INFINITY, hi = -INFINITY;
-        bottom([&](double a, double b, double c) {
-            double v = c - dx * a - dy * b;
-            lo = std::min(lo, v);
-            hi = std::max(hi, v);
-        });
-        return (hi - lo) * 1e6;
-    }
     template <int P> void report(const std::string& name, const Model& m, const Result<P>& r, double tol, bool json)
     {
         using namespace std;
@@ -125,7 +86,6 @@ namespace examples {
         field("peak_mib", peak);
         field("grid_complexity", double(grid) / r.free_dofs);
         field("operator_complexity", double(op) / r.hierarchy.front().operator_nnz);
-        field("warpage_um", warpage(m, r));
         field("displacement_um", u * 1e6);
         field("von_mises_mpa", vm * 1e-6);
         vector<int> layers(m.materials.size());

@@ -141,7 +141,6 @@ def main():
                     "grid_complexity",
                     "ms_per_iter",
                     "residual",
-                    "warpage_um",
                     "displacement_um",
                     "von_mises_mpa",
                 ):
