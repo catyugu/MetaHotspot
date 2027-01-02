@@ -357,7 +357,9 @@ namespace thermo::detail {
             , residual(p.size())
             , correction(p.size())
             , smoother(free, top.blocks, stiffness, residual, correction)
-        { build_coarse_space(p, order, elements, quadrature, top.linear_row, coarsest_dofs); }
+        {
+            build_coarse_space(p, order, elements, quadrature, top.linear_row, coarsest_dofs);
+        }
 
         void build_coarse_space(const Field& p, const std::vector<int>& order, const std::vector<Element>& elements,
             const Q1Blocks& quadrature, const Q1Row& linear_row, int coarsest_dofs)

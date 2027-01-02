@@ -646,5 +646,7 @@ namespace thermo {
         run(model, mesh, count, temperatures, output);
     }
     array<Voigt, 27> stress(const Model& model, const Result& r, const Element& e)
-    { return model.order == Order::Linear ? Hex<1>::stress(model, r, e) : Hex<2>::stress(model, r, e); }
+    {
+        return model.order == Order::Linear ? Hex<1>::stress(model, r, e) : Hex<2>::stress(model, r, e);
+    }
 } // namespace thermo
