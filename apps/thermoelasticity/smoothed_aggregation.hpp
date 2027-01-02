@@ -178,29 +178,40 @@ namespace thermo::detail::sa {
             for (int i = 0; i < n; i++)
                 for (int j = 0; j < int(p[i].size()); j++)
                     columns[p[i][j].j].push_back({i, j});
-            // Accumulate one Galerkin block row at a time without storing A0 or AP.
+            // Form one column of A^T P at a time. Combine shared neighbors before
+            // multiplying by their prolongation rows, without materializing AP.
             next.A.resize(m);
 #pragma omp parallel
             {
                 vector<int> pos(m, -1);
                 vector<Entry<6>> tmp;
+                vector<int> slot(n, -1);
+                vector<Entry<N>> column;
 #pragma omp for schedule(dynamic, 16)
                 for (int c = 0; c < m; c++) {
                     tmp.clear();
+                    column.clear();
                     for (auto [i, k] : columns[c]) {
                         auto& w = p[i][k].a;
                         visit(i, [&](int j, const auto& a) {
                             if (id[j] < 0)
                                 return;
-                            const W t = a.transpose() * w;
-                            for (auto& e : p[j]) {
-                                if (pos[e.j] < 0) {
-                                    pos[e.j] = tmp.size();
-                                    tmp.push_back({e.j, Six::Zero()});
-                                }
-                                tmp[pos[e.j]].a.noalias() += t.transpose() * e.a;
+                            if (slot[j] < 0) {
+                                slot[j] = column.size();
+                                column.push_back({j, W::Zero()});
                             }
+                            column[slot[j]].a.noalias() += a.transpose() * w;
                         });
+                    }
+                    for (auto& [j, t] : column) {
+                        slot[j] = -1;
+                        for (auto& e : p[j]) {
+                            if (pos[e.j] < 0) {
+                                pos[e.j] = tmp.size();
+                                tmp.push_back({e.j, Six::Zero()});
+                            }
+                            tmp[pos[e.j]].a.noalias() += t.transpose() * e.a;
+                        }
                     }
                     for (auto& e : tmp)
                         pos[e.j] = -1;
@@ -264,13 +275,66 @@ namespace thermo::detail::sa {
             : multiply(fine.apply)
         {
             const int n = points.size();
+            auto& element_row = fine.linear_row;
+            vector<array<int, 8>> stars(n);
+            for (auto& s : stars)
+                s.fill(-1);
+            for (int k = 0; k < int(elements.size()); ++k)
+                for (int a = 0; a < 8; ++a) {
+                    int g = elements[k].nodes[a];
+                    if (g >= 0)
+                        stars[g][a] = k;
+                }
+            using Block = Eigen::Matrix<double, 3, 3, Eigen::RowMajor>;
+            auto visit = [&](int i, auto&& consume) {
+                array<int, 27> ids;
+                ids.fill(-1);
+                array<Block, 27> vals;
+                for (int a = 0; a < 8; ++a) {
+                    const int k = stars[i][a];
+                    if (k < 0)
+                        continue;
+                    ElementRow row;
+                    element_row(k, a, row);
+                    for (int b = 0; b < 8; ++b) {
+                        const int j = elements[k].nodes[b];
+                        if (j < 0)
+                            continue;
+                        const int t = neighbor_slots[a][b];
+                        Eigen::Map<const Block> block(row[b][0].data());
+                        if (ids[t] < 0)
+                            vals[t] = block;
+                        else
+                            vals[t] += block;
+                        ids[t] = j;
+                    }
+                }
+                for (int t = 0; t < 27; ++t)
+                    if (ids[t] >= 0)
+                        consume(ids[t], vals[t]);
+            };
+            setup(points, free, fine.blocks, limit, visit);
+        }
+
+        template <class Visit>
+        Hierarchy(const FieldN<3>& points, const FreeMask& free, const FineLevel& fine, int limit, Visit visit)
+            : multiply(fine.apply)
+        {
+            setup(points, free, fine.blocks, limit, visit);
+        }
+
+    private:
+        template <class Visit>
+        void setup(const FieldN<3>& points, const FreeMask& free, const Blocks& blocks, int limit, Visit visit)
+        {
+            const int n = points.size();
             vector<int> rank(n);
             for (int i = 0; i < n; i++) {
                 rank[i] = free[i][0] + free[i][1] + free[i][2];
             }
             {
                 FieldN<3> r(n), q(n);
-                top.jac = make_unique<JacobiBlocks<3>>(free, fine.blocks, multiply, r, q);
+                top.jac = make_unique<JacobiBlocks<3>>(free, blocks, multiply, r, q);
             }
             Coarse current;
             vector<Six> modes;
@@ -283,47 +347,10 @@ namespace thermo::detail::sa {
                         if (!free[i][d])
                             B[i].row(d).setZero();
                 }
-                auto& element_row = fine.linear_row;
-                vector<array<int, 8>> stars(n);
-                for (auto& s : stars)
-                    s.fill(-1);
-                for (int k = 0; k < int(elements.size()); ++k)
-                    for (int a = 0; a < 8; ++a) {
-                        int g = elements[k].nodes[a];
-                        if (g >= 0)
-                            stars[g][a] = k;
-                    }
-
-                using Block = Eigen::Matrix<double, 3, 3, Eigen::RowMajor>;
-                auto visit = [&](int i, auto&& consume) {
-                    array<int, 27> ids;
-                    ids.fill(-1);
-                    array<Block, 27> vals;
-                    for (int a = 0; a < 8; ++a) {
-                        const int k = stars[i][a];
-                        if (k < 0)
-                            continue;
-                        ElementRow row;
-                        element_row(k, a, row);
-                        for (int b = 0; b < 8; ++b) {
-                            const int j = elements[k].nodes[b];
-                            if (j < 0)
-                                continue;
-                            const int t = neighbor_slots[a][b];
-                            Eigen::Map<const Block> block(row[b][0].data());
-                            if (ids[t] < 0)
-                                vals[t] = block;
-                            else
-                                vals[t] += block;
-                            ids[t] = j;
-                        }
-                    }
-                    for (int t = 0; t < 27; ++t)
-                        if (ids[t] >= 0)
-                            consume(ids[t], vals[t]);
-                };
                 modes = top.build(visit, B, rank, current);
             }
+            if (current.A.empty())
+                throw runtime_error("empty aggregate space");
             int prev = n * 3;
             for (;;) {
                 int m = current.A.size();
@@ -394,6 +421,8 @@ namespace thermo::detail::sa {
                     b, x, [&](auto& v, auto& u) { l.h.apply(v, u); }, [&](auto& v, auto& u) { solve(k + 1, v, u); });
             }
         }
+
+    public:
         void apply(const FieldN<3>& r, FieldN<3>& z) const
         {
             top.cycle(r, z, cref(multiply), [&](auto& v, auto& u) { solve(0, v, u); });

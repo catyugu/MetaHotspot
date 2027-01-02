@@ -150,27 +150,15 @@ namespace thermo {
                     scatter_stress(f, g, s, cell.inv);
                 }
             }
-            // Stream one Q1 block row using the same material and quadrature as apply().
-            void linear_row(int k, int a, detail::ElementRow& row) const
-            {
-                const auto& cell = data[k];
-                for (int d = 0; d < 3; ++d) {
-                    Local x {}, y {};
-                    x[a][d] = 1;
-                    apply_cell(cell, x, y);
-                    for (int b = 0; b < 8; ++b)
-                        row[b][d] = y[b];
-                }
-            }
-            // Exact Q1 Galerkin integrals on the original Q2 Gauss rule and constitutive data.
+            // Exact Q1 Galerkin integrals on the original element Gauss rule and constitutive data.
             // The local 24x24 work array is only a per-thread quadrature accumulator, never stored across cells.
             void q1_blocks(const Result& result, const array<vector<int>, 8>& colors, const detail::Q1Emit& emit) const
             {
                 constexpr int v[3][3] = {{0, 5, 4}, {5, 1, 3}, {4, 3, 2}};
                 array<array<Vec, 8>, N> ref;
+                const auto rule = Hex<P>::basis(true);
                 for (int q = 0; q < N; ++q) {
-                    auto a = digit(q);
-                    Vec x {0.5 + sqrt(.15) * (a[0] - 1), 0.5 + sqrt(.15) * (a[1] - 1), 0.5 + sqrt(.15) * (a[2] - 1)};
+                    const Vec x = rule[q].position;
                     for (int n = 0; n < 8; ++n) {
                         Vec f, d;
                         for (int i = 0; i < 3; ++i) {
@@ -445,18 +433,16 @@ namespace thermo {
             sys.setup(model);
             auto& result = sys.result;
             auto& u = result.displacement;
-            detail::FineLevel fine;
-            fine.apply = [&](const Field& x, Field& y) { sys.apply(x, y); };
-            fine.blocks = [&](const detail::Emit& f) { sys.fine_blocks(result, sys.colors, f); };
+            detail::Q1Blocks integrate = [&](const detail::Q1Emit& f) { sys.q1_blocks(result, sys.colors, f); };
             auto preconditioner = [&] {
-                if constexpr (P == 1) {
-                    fine.linear_row = [&](int k, int a, detail::ElementRow& row) { sys.linear_row(k, a, row); };
-                    return detail::Aggregation(result, sys.active, fine, coarsest_dofs);
-                }
+                if constexpr (P == 1)
+                    return detail::Aggregation(result.points, sys.active, integrate, coarsest_dofs);
                 else
                     return detail::Preconditioner(
-                        result.points, sys.order, result.elements, sys.active, fine.apply, fine.blocks,
-                        [&](const detail::Q1Emit& f) { sys.q1_blocks(result, sys.colors, f); }, coarsest_dofs);
+                        result.points, sys.order, result.elements, sys.active,
+                        [&](const Field& x, Field& y) { sys.apply(x, y); },
+                        [&](const detail::Emit& f) { sys.fine_blocks(result, sys.colors, f); }, integrate,
+                        coarsest_dofs);
             }();
 
             auto ready = Clock::now();

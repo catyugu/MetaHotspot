@@ -9,8 +9,9 @@ namespace thermo::detail {
         std::unique_ptr<Impl> impl;
 
     public:
-        Aggregation(const Result<1>&, const FreeMask&, const FineLevel&, int);
+        Aggregation(const std::vector<Vec>&, const FreeMask&, const Q1Blocks&, int);
         ~Aggregation();
+        void multiply(const std::vector<Vec>&, std::vector<Vec>&) const;
         void apply(const std::vector<Vec>&, std::vector<Vec>&) const;
         std::vector<LevelStats> hierarchy() const;
     };
