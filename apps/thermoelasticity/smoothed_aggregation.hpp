@@ -285,17 +285,7 @@ namespace thermo::detail::sa {
                         if (g >= 0)
                             stars[g][a] = k;
                     }
-                static constexpr auto offsets = [] {
-                    array<array<int, 8>, 8> table {};
-                    for (int a = 0; a < 8; ++a)
-                        for (int b = 0; b < 8; ++b) {
-                            int slot = 0, radix = 1;
-                            for (int d = 0; d < 3; ++d, radix *= 3)
-                                slot += radix * (1 + ((b >> d) & 1) - ((a >> d) & 1));
-                            table[a][b] = slot;
-                        }
-                    return table;
-                }();
+
                 using Block = Eigen::Matrix<double, 3, 3, Eigen::RowMajor>;
                 auto visit = [&](int i, auto&& consume) {
                     array<int, 27> ids;
@@ -311,7 +301,7 @@ namespace thermo::detail::sa {
                             const int j = elements[k].nodes[b];
                             if (j < 0)
                                 continue;
-                            const int t = offsets[a][b];
+                            const int t = neighbor_slots[a][b];
                             Eigen::Map<const Block> block(row[b][0].data());
                             if (ids[t] < 0)
                                 vals[t] = block;
