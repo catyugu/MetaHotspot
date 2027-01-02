@@ -15,18 +15,20 @@ namespace thermo::detail {
         std::vector<Eigen::Matrix<float, N, N>> inverse;
         double omega = 1;
 
-      public:
+    public:
         M weight(int i) const { return omega * inverse[i].template cast<double>(); }
-        void apply(const Field& r, Field& z) const {
+        void apply(const Field& r, Field& z) const
+        {
 #pragma omp parallel for schedule(static)
             for (int i = 0; i < int(r.size()); ++i)
-                Eigen::Map<V>(z[i].data()) =
-                    omega * (inverse[i].template cast<double>() * Eigen::Map<const V>(r[i].data()));
+                Eigen::Map<V>(z[i].data())
+                    = omega * (inverse[i].template cast<double>() * Eigen::Map<const V>(r[i].data()));
         }
 
         template <class Mask, class Blocks, class Multiply>
         JacobiBlocks(const Mask& free, const Blocks& blocks, const Multiply& multiply, Field& r, Field& q)
-            : inverse(free.size()) {
+            : inverse(free.size())
+        {
             const int n = int(free.size());
             {
                 std::vector<M> diag(n, M::Zero());

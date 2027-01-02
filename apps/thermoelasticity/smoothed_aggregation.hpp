@@ -25,7 +25,8 @@ namespace thermo::detail::sa {
     using Graph = vector<vector<Edge>>;
 
     // Greedy MIS in G^2 (first level) or G. Attach by strongest eligible edge.
-    inline vector<int> aggregate(const Graph& g, bool square, int& count) {
+    inline vector<int> aggregate(const Graph& g, bool square, int& count)
+    {
         int n = g.size();
         vector<int> id(n, -1);
         vector<char> covered(n);
@@ -58,7 +59,8 @@ namespace thermo::detail::sa {
     struct Coarse {
         Rows<6> A;
         vector<int> rank;
-        void apply(const FieldN<6>& x, FieldN<6>& y) const {
+        void apply(const FieldN<6>& x, FieldN<6>& y) const
+        {
 #pragma omp parallel for schedule(static)
             for (int i = 0; i < int(A.size()); i++) {
                 VecN<6> sum = VecN<6>::Zero();
@@ -73,7 +75,8 @@ namespace thermo::detail::sa {
         unique_ptr<JacobiBlocks<N>> jac;
         vector<vector<pair<int, int>>> columns;
         template <class Visit>
-        vector<Six> build(Visit visit, vector<Modes<N>>& B, const vector<int>& rank, Coarse& next) {
+        vector<Six> build(Visit visit, vector<Modes<N>>& B, const vector<int>& rank, Coarse& next)
+        {
             using W = Modes<N>;
             int n = B.size(), m = 0;
             vector<int> id;
@@ -205,7 +208,8 @@ namespace thermo::detail::sa {
                         e.a = (0.5 * (e.a + e.a.transpose())).eval();
             return R;
         }
-        template <class Op, class Solve> void cycle(const FieldN<N>& b, FieldN<N>& x, Op op, Solve recurse) const {
+        template <class Op, class Solve> void cycle(const FieldN<N>& b, FieldN<N>& x, Op op, Solve recurse) const
+        {
             int n = p.size();
             FieldN<N> r(n);
             auto residual = [&]() {
@@ -249,8 +253,9 @@ namespace thermo::detail::sa {
         Eigen::SimplicialLDLT<Sparse> chol;
         vector<int> off;
         Hierarchy(const vector<Vec>& points, const vector<Element>& elements, const FreeMask& free,
-                  const FineLevel& fine, int limit)
-            : multiply(fine.apply) {
+            const FineLevel& fine, int limit)
+            : multiply(fine.apply)
+        {
             const int n = points.size();
             vector<int> rank(n);
             for (int i = 0; i < n; i++) {
@@ -279,7 +284,7 @@ namespace thermo::detail::sa {
                             stars[g][a] = k;
                     }
                 static constexpr auto offsets = [] {
-                    array<array<int, 8>, 8> offsets{};
+                    array<array<int, 8>, 8> offsets {};
                     for (int a = 0; a < 8; ++a)
                         for (int b = 0; b < 8; ++b) {
                             int slot = 0, radix = 1;
@@ -349,8 +354,8 @@ namespace thermo::detail::sa {
                                     emit(i, d);
                                 }
                     };
-                    l.t.jac =
-                        make_unique<JacobiBlocks<6>>(mask, blocks, [&](auto& x, auto& y) { l.h.apply(x, y); }, r, q);
+                    l.t.jac
+                        = make_unique<JacobiBlocks<6>>(mask, blocks, [&](auto& x, auto& y) { l.h.apply(x, y); }, r, q);
                 }
                 modes = l.t.build(
                     [&](int i, auto consume) {
@@ -372,7 +377,8 @@ namespace thermo::detail::sa {
             if (chol.info() != Eigen::Success || chol.vectorD().minCoeff() <= 0)
                 throw runtime_error("coarse LDLT failed");
         }
-        void solve(int k, const FieldN<6>& b, FieldN<6>& x) const {
+        void solve(int k, const FieldN<6>& b, FieldN<6>& x) const
+        {
             if (k == int(levels.size())) {
                 Eigen::VectorXd rhs(off.back());
                 for (int i = 0; i < int(b.size()); i++)
@@ -380,13 +386,15 @@ namespace thermo::detail::sa {
                 Eigen::VectorXd y = chol.solve(rhs);
                 for (int i = 0; i < int(x.size()); i++)
                     copy_n(y.data() + off[i], off[i + 1] - off[i], x[i].data());
-            } else {
+            }
+            else {
                 auto& l = levels[k];
                 l.t.cycle(
                     b, x, [&](auto& v, auto& u) { l.h.apply(v, u); }, [&](auto& v, auto& u) { solve(k + 1, v, u); });
             }
         }
-        void apply(const FieldN<3>& r, FieldN<3>& z) const {
+        void apply(const FieldN<3>& r, FieldN<3>& z) const
+        {
             top.cycle(r, z, cref(multiply), [&](auto& v, auto& u) { solve(0, v, u); });
         }
     };
