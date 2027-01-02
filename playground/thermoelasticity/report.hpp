@@ -6,9 +6,13 @@
 #include <omp.h>
 #endif
 #if defined(_WIN32)
+#ifndef NOMINMAX
 #define NOMINMAX
-#include <psapi.h>
+#endif
 #include <windows.h>
+
+// psapi.h requires the Windows SDK types declared above.
+#include <psapi.h>
 #elif defined(__linux__) || defined(__APPLE__)
 #include <sys/resource.h>
 #endif
