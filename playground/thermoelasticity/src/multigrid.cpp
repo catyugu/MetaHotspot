@@ -59,18 +59,19 @@ namespace thermo::detail {
         }
         Mul stiffness;
         FreeMask active;
-        mutable Field residual, correction;
+        mutable Field residual;
         BlockJacobi smoother;
         Data(const std::vector<Vec>& p, const std::vector<int>& order, const std::vector<Element<2>>& elements,
             const FreeMask& free, const Mul& A, const Blocks& blocks, const Q1Blocks& quadrature, int coarsest_dofs)
             : stiffness(A)
             , active(free)
             , residual(p.size())
-            , correction(p.size())
-            , smoother(free, blocks, stiffness, residual, correction)
+            , smoother([&] {
+                Field work(p.size());
+                return BlockJacobi(free, blocks, stiffness, residual, work);
+            }())
         {
             using namespace std;
-            Field().swap(correction);
             const int n = p.size();
             if (coarsest_dofs < 1)
                 throw invalid_argument("coarsest_dofs must be positive");
